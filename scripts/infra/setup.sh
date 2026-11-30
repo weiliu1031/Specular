@@ -244,7 +244,7 @@ setup_python_tool_env() {
 TLX_GIT_URL="https://github.com/tlaplus-x/tlx"
 TLX_GIT_REV="5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8"
 NATIVE_RELEASE_TAG="native-${TLX_GIT_REV:0:7}"
-NATIVE_RELEASE_BASE="${SPECULAR_NATIVE_RELEASE_BASE:-https://github.com/specular-org/Specular/releases/download/$NATIVE_RELEASE_TAG}"
+NATIVE_RELEASE_BASE="${SPECULAR_NATIVE_RELEASE_BASE:-https://github.com/weiliu1031/Specular/releases/download/$NATIVE_RELEASE_TAG}"
 
 detect_native_platform() {
   local os_name arch_name

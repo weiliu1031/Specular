@@ -21,7 +21,7 @@ SKILL = Path(__file__).resolve().parents[1]
 TLX_GIT_URL = "https://github.com/tlaplus-x/tlx"
 TLX_GIT_REV = "5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8"
 NATIVE_RELEASE_TAG = f"native-{TLX_GIT_REV[:7]}"
-NATIVE_RELEASE_BASE = f"https://github.com/specular-org/Specular/releases/download/{NATIVE_RELEASE_TAG}"
+NATIVE_RELEASE_BASE = f"https://github.com/weiliu1031/Specular/releases/download/{NATIVE_RELEASE_TAG}"
 # Optional pinned SHA-256 checksums per platform ("linux-x64", "linux-aarch64", "mac-x64", "mac-aarch64").
 # When a platform is not pinned here, SHA256SUMS.txt from the release base is used to verify downloads.
 NATIVE_BUNDLE_HASHES: dict[str, str] = {}
