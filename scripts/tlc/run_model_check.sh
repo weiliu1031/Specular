@@ -211,8 +211,8 @@ fi
 echo "Log File:        $LOG_FILE"
 echo -e "${GREEN}================================${NC}"
 
-if [[ "$CDOT_MODE" == true || "$CONTINUE_ON_ERROR" == true || -n "$SIMULATE_FILE" ]]; then
-    echo "Error: tlx does not support -A, -C, or -f." >&2
+if [[ "$CONTINUE_ON_ERROR" == true || -n "$SIMULATE_FILE" ]]; then
+    echo "Error: tlx does not support -C or -f." >&2
     exit 2
 fi
 # Bare sizes in the wrapper are bytes, whereas tlx reads them as MiB.

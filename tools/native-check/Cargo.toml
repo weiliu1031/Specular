@@ -4,4 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+serde_json = "1"
+tlx-front = { git = "https://github.com/tlaplus-x/tlx", rev = "5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8" }
 tlx-sema = { git = "https://github.com/tlaplus-x/tlx", rev = "5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8" }

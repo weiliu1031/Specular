@@ -55,10 +55,10 @@ An explicit `TOOLDIR` in `validate.sh` or `SPECULAR_LITE_JAVA` in `specular-lite
 selects the Java toolchain.
 
 The model script passes `-m` as the tlx search budget (rounded up to MiB).
-The existing reservation still counts `-m + -M`. Exhaustive depth bounds (`-d`)
-are enforced via `CONSTRAINT TLCGet("level") <= N`. The tlx backend reports an
-error for action composition mode (`-A`), continuing after errors (`-C`), or
-simulation trace file output (`-f`).
+The existing reservation still counts `-m + -M`. Action composition (`-A`, `\cdot`)
+and exhaustive depth bounds (`-d`, enforced via `CONSTRAINT TLCGet("level") <= N`)
+are supported natively. The tlx backend reports an error for continuing after
+errors (`-C`) or simulation trace file output (`-f`).
 Simulation depth (`-S -p`) and JSON counterexample output (`-j`) are supported.
 The trace validator passes each NDJSON path in `JSON` and uses the checker's
 exit status. Models using additional Java module overrides require native

@@ -248,3 +248,75 @@ def test_run_model_check_exhaustive_depth_bound_via_constraint(tmp_path: Path) -
     assert res.returncode == 0, res.stdout + res.stderr
     assert "The depth of the complete state graph search is 3." in log.read_text()
     assert not list(tmp_path.glob("_SpecularDepth_*"))
+
+
+@pytest.mark.skipif(not (REPO_ROOT / "_build/native/bin/specular-sema").is_file(), reason="requires specular-sema")
+def test_specular_sema_vav_uses_real_hir_including_higher_order_and_case(tmp_path: Path) -> None:
+    sema = REPO_ROOT / "_build/native/bin/specular-sema"
+    spec = tmp_path / "HirVav.tla"
+    spec.write_text(
+        "---- MODULE HirVav ----\n"
+        "EXTENDS Naturals\n"
+        "VARIABLES x, y\n"
+        "vars == <<x, y>>\n"
+        "Init == x = 0 /\\ y = 0\n"
+        "Wrap(Op(_)) == Op(1)\n"
+        "SetBoth(v) == x' = v /\\ y' = v\n"
+        "SetOnlyX(v) == x' = v\n"
+        "GoodHigherOrder == Wrap(SetBoth)\n"
+        "MissingHigherOrder == Wrap(SetOnlyX)\n"
+        "CaseMissing == CASE x = 0 -> (x' = 1 /\\ y' = 1) [] OTHER -> x' = 2\n"
+        "DupAssign == x' = 1 /\\ x' = 2 /\\ UNCHANGED y\n"
+        "Next == GoodHigherOrder \\/ MissingHigherOrder \\/ CaseMissing \\/ DupAssign\n"
+        "====\n"
+    )
+    res = subprocess.run([str(sema), "--vav", "--json", spec.name], cwd=tmp_path, capture_output=True, text=True, check=True)
+    payload = json.loads(res.stdout)
+    found = {(i["function"], i["type"]) for i in payload["issues"]}
+    assert ("MissingHigherOrder", "MISSING") in found, found
+    assert ("CaseMissing", "MISSING") in found, found
+    assert ("DupAssign", "DUPLICATE") in found, found
+    assert not any(i["function"] == "GoodHigherOrder" for i in payload["issues"]), found
+
+
+@pytest.mark.skipif(not TLX_BIN.is_file(), reason="requires built native tlx binary")
+def test_run_model_check_allows_cdot_flag_a(tmp_path: Path) -> None:
+    (tmp_path / "Cdot.tla").write_text(
+        "---- MODULE Cdot ----\n"
+        "EXTENDS Naturals\n"
+        "VARIABLE x\n"
+        "Init == x = 0\n"
+        "Step1 == x < 2 /\\ x' = x + 1\n"
+        "Step2 == x' = x + 1\n"
+        "Next == Step1 \\cdot Step2\n"
+        "Spec == Init /\\ [][Next]_x\n"
+        "====\n"
+    )
+    (tmp_path / "Cdot.cfg").write_text("SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n")
+    log = tmp_path / "cdot.log"
+    res = subprocess.run(
+        [
+            str(REPO_ROOT / "scripts/tlc/run_model_check.sh"),
+            "-s",
+            str(tmp_path / "Cdot.tla"),
+            "-c",
+            str(tmp_path / "Cdot.cfg"),
+            "-m",
+            "256M",
+            "-M",
+            "64M",
+            "-w",
+            "1",
+            "-A",
+            "-t",
+            "1",
+            "-o",
+            str(log),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Model checking completed. No error has been found." in log.read_text()
