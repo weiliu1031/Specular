@@ -25,6 +25,8 @@
   <a href="README.md">English</a> | <strong>简体中文</strong>
 </p>
 
+> **关于本分支（无 JVM 版说明）**：本仓库基于 [specular-org/Specular](https://github.com/specular-org/Specular) 修改，初衷很直接——我们不希望在本地安装和维护 Java、JVM 或 Maven 环境。因此我们将底层的 TLC、SANY 和 Java 版 CFA 整体替换为原生 Rust 工具链（[`tlx`](https://github.com/tlaplus-x/tlx) 与内置的 `specular-sema`），完整保留了 `specular run`、`specular-lite`、轨迹验证、VAV 分析、反例重放和断点调试等原有工作流与用法。受限于 `tlx` 与原版 TLC 的差异，少数边缘能力暂不支持：`-C`（出错后继续收集所有违例）、`-f`（模拟模式轨迹落盘）、自定义 Java Module Override、TLC 二进制 `.bin` 轨迹、嵌套子表达式级覆盖率，以及交互式单步调试（`step_over`/`step_into`/`step_out`）。
+
 > **网络安全策略说明**：部分模型提供商可能会将漏洞复现判定为网络安全风险并拦截。建议通过[混合 Agent 配置](docs/Usage.md#hybrid-agent-configuration)将漏洞复现阶段（`confirm`）分配给不会拦截该流程的模型（如 GLM-5.4）。若希望使用最新的 OpenAI 或 Anthropic 模型执行复现，可申请对应的 Trusted Access（[OpenAI](https://chatgpt.com/cyber)、[Anthropic](https://portal.anthropic.com/programs/cvp)），或通过 [`--policy-retries`](docs/Usage.md#agents-and-authentication) 让 Specular 自动重试被拦截的 Agent。
 
 > **Specula 现已更名为 Specular**：如需从旧版本升级，请参考 [Switching from Specula](docs/Usage.md#switching-from-specula)。

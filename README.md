@@ -25,6 +25,8 @@ Scaling formal specs for autonomous bug finding
   <strong>English</strong> | <a href="README_zh.md">简体中文</a>
 </p>
 
+> **About this fork (No-JVM Edition).** This fork of [specular-org/Specular](https://github.com/specular-org/Specular) exists for one simple reason: we do not want to install or maintain Java, a JVM, or Maven locally. It replaces TLC, SANY, and the Java CFA analyzer with a native Rust backend ([`tlx`](https://github.com/tlaplus-x/tlx) and the bundled `specular-sema` checker), keeping the same `specular run`, `specular-lite`, trace validation, VAV, trace replay, and trace debugging workflows out of the box. Compared to upstream TLC, a few edge-case features are not supported: `-C` (continue after errors), `-f` (writing simulation traces to files), custom Java module overrides, binary `.bin` traces, sub-expression coverage granularity, and interactive step-by-step DAP debugging (`step_over`/`step_into`/`step_out`).
+
 > **Cyberattack clearance.** Model providers may block bug replay as a cybersecurity risk. We recommend running bug replay (the `confirm` phase) on a model that does not block it, such as GLM-5.4, through a [hybrid configuration](docs/Usage.md#hybrid-agent-configuration). To replay bugs with the latest OpenAI or Anthropic models instead, apply for Trusted Access ([OpenAI](https://chatgpt.com/cyber), [Anthropic](https://portal.anthropic.com/programs/cvp)), or let Specular retry blocked agents with [`--policy-retries`](docs/Usage.md#agents-and-authentication).
 
 > **Specula is now Specular.** To update an existing install, follow [Switching from Specula](docs/Usage.md#switching-from-specula).
