@@ -13,12 +13,16 @@ Scaling formal specs for autonomous bug finding
   <a href="https://arxiv.org/abs/2607.25333">
     <img src="https://img.shields.io/badge/arXiv-2607.25333-b31b1b.svg" alt="arXiv: 2607.25333">
   </a>
-  <a href="https://github.com/specular-org/Specular/actions/workflows/ci.yml">
-    <img src="https://github.com/specular-org/Specular/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI">
+  <a href="https://github.com/weiliu1031/Specular/actions/workflows/ci.yml">
+    <img src="https://github.com/weiliu1031/Specular/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI">
   </a>
-  <a href="https://github.com/specular-org/Specular/blob/main/LICENSE">
+  <a href="https://github.com/weiliu1031/Specular/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache 2.0">
   </a>
+</p>
+
+<p align="center">
+  <strong>English</strong> | <a href="README_zh.md">简体中文</a>
 </p>
 
 > **Cyberattack clearance.** Model providers may block bug replay as a cybersecurity risk. We recommend running bug replay (the `confirm` phase) on a model that does not block it, such as GLM-5.4, through a [hybrid configuration](docs/Usage.md#hybrid-agent-configuration). To replay bugs with the latest OpenAI or Anthropic models instead, apply for Trusted Access ([OpenAI](https://chatgpt.com/cyber), [Anthropic](https://portal.anthropic.com/programs/cvp)), or let Specular retry blocked agents with [`--policy-retries`](docs/Usage.md#agents-and-authentication).
@@ -36,7 +40,7 @@ Browse the [case-study archive](https://github.com/specular-org/specula-case-stu
 
 - Python 3.10+ with pip
 - [uv](https://docs.astral.sh/uv/)
-- Java 21+ with Maven
+- **No JVM required:** Specular uses a native Rust TLA+ backend (`tlx` and `specular-sema`). `specular setup` and `specular-lite` automatically download verified prebuilt binaries for macOS/Linux (x64/arm64), with `cargo` (Rust) as an optional fallback if building from source.
 - GitHub CLI `gh`
 - Supported agents (Claude Code, Codex, Copilot CLI, OpenCode, Pi, or Antigravity CLI `agy`). Please contribute [adapters](./scripts/launch/adapters) for new agents.
 - Coding agent. (Specular uses coding agents to read code, infer invariants, and reason about counterexamples.)
@@ -57,9 +61,9 @@ Other strong coding agents may work, but we do not test them regularly during ou
 ## Setup
 
 ```bash
-git clone https://github.com/specular-org/Specular.git && cd Specular
+git clone https://github.com/weiliu1031/Specular.git && cd Specular
 uv tool install -e .   # installs the `specular` command
-specular setup          # installs the agent skills and MCP tools, builds the bundled tools
+specular setup          # installs native tlx/specular-sema, agent skills, and MCP tools
 ```
 
 <details>
@@ -67,8 +71,8 @@ specular setup          # installs the agent skills and MCP tools, builds the bu
 
 You need to set up the Specular Agent Skills and MCP with your coding agent.
 
-- Symlink [the Specular `skills` directory](https://github.com/specular-org/Specular/tree/main/skills) to the one read by your coding agent, e.g., `~/.claude/skills` or `.claude/skills` for Claude Code, `~/.codex/skills` or `.agents/skills` for Codex, and `.github/skills` for Copilot CLI.
-- Add the `trace_debugger`, `spec_analyzer`, and `inv_checking_tool` [MCP tools](https://github.com/specular-org/Specular/tree/main/tools/) to your agent config. Please [build the CFA tool](./tools/cfa) with Maven before adding `spec_analyzer`.
+- Symlink [the Specular `skills` directory](https://github.com/weiliu1031/Specular/tree/main/skills) to the one read by your coding agent, e.g., `~/.claude/skills` or `.claude/skills` for Claude Code, `~/.codex/skills` or `.agents/skills` for Codex, and `.github/skills` for Copilot CLI.
+- Add the `trace_debugger`, `spec_analyzer`, and `inv_checking_tool` [MCP tools](https://github.com/weiliu1031/Specular/tree/main/tools/) to your agent config. All three run natively without Java or Maven (`spec_analyzer` uses `specular-sema --vav` with a pure-Python fallback).
 
 ```bash
 # for trace debugger MCP
