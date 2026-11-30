@@ -7,6 +7,7 @@ It provides concise feedback suitable for AI agents.
 import asyncio
 import os
 import re
+import shutil
 from typing import Any
 
 from ..utils.errors import ExecutionError
@@ -59,65 +60,54 @@ class TraceValidationHandler(BaseHandler):
             - For error:
               - raw_output: Full TLC output
         """
-        # Get JAR paths
-        tla_jar, community_jar = self._get_jar_paths(arguments)
+        # Build native tlx command
+        cmd = self._build_command(arguments)
 
-        # Build command
-        cmd = self._build_command(arguments, tla_jar, community_jar)
-
-        # Run TLC
-        logger.info(f"Running TLC: {' '.join(cmd)}")
+        # Run tlx
+        logger.info(f"Running tlx: {' '.join(cmd)}")
         output = await self._run_tlc(cmd, arguments)
 
         # Parse output
         include_last_state = arguments.get("include_last_state", False)
         return self._parse_output(output, include_last_state)
 
-    def _get_jar_paths(self, args: dict[str, Any]) -> tuple[str, str]:
-        """Get TLA+ JAR paths."""
-        tla_jar = args.get("tla_jar")
-        community_jar = args.get("community_jar")
+    def _find_native_tlx(self) -> str:
+        """Resolve native tlx binary (no JVM)."""
+        native_bin = os.environ.get("SPECULAR_NATIVE_BIN")
+        if native_bin:
+            candidate = os.path.join(native_bin, "tlx")
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+            raise ExecutionError(f"tlx not found in SPECULAR_NATIVE_BIN: {native_bin}")
+        roots = []
+        specular_root = os.environ.get("SPECULAR_ROOT")
+        if specular_root:
+            roots.append(specular_root)
+        this_file = os.path.abspath(__file__)
+        roots.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(this_file)))))))
+        for root in roots:
+            candidate = os.path.join(root, "_build", "native", "bin", "tlx")
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        found = shutil.which("tlx")
+        if found:
+            return found
+        raise ExecutionError("Native tlx binary not found; set SPECULAR_NATIVE_BIN or install tlx onto PATH")
 
-        if tla_jar is None or community_jar is None:
-            specular_root = os.environ.get("SPECULAR_ROOT")
-            if specular_root:
-                default_lib = os.path.join(specular_root, "lib")
-            else:
-                # Calculate relative to this file
-                this_file = os.path.abspath(__file__)
-                handlers_dir = os.path.dirname(this_file)
-                tla_mcp_dir = os.path.dirname(handlers_dir)
-                src_dir = os.path.dirname(tla_mcp_dir)
-                tool_dir = os.path.dirname(src_dir)
-                tools_dir = os.path.dirname(tool_dir)
-                specular_root = os.path.dirname(tools_dir)
-                default_lib = os.path.join(specular_root, "lib")
-
-            tla_jar = tla_jar or os.path.join(default_lib, "tla2tools.jar")
-            community_jar = community_jar or os.path.join(default_lib, "CommunityModules-deps.jar")
-
-        return tla_jar, community_jar
-
-    def _build_command(self, args: dict[str, Any], tla_jar: str, community_jar: str) -> list:
-        """Build TLC command."""
-        classpath = f"{tla_jar}:{community_jar}"
+    def _build_command(self, args: dict[str, Any]) -> list:
+        """Build native tlx command."""
         metadir = args.get("metadir", "/tmp/tlc_validation")
         return [
-            "java",
-            "-XX:+UseParallelGC",
-            "-Xmx4G",
-            "-cp",
-            classpath,
-            "tlc2.TLC",
+            self._find_native_tlx(),
+            "check",
+            "-tlc",
+            "-workers",
+            "1",
             "-config",
             args["config_file"],
             args["spec_file"],
-            "-lncheck",
-            "final",
             "-metadir",
             metadir,
-            "-fpmem",
-            "0.9",
         ]
 
     async def _run_tlc(self, cmd: list, args: dict[str, Any]) -> str:
@@ -162,8 +152,8 @@ class TraceValidationHandler(BaseHandler):
     def _parse_trace_mismatch(self, output: str, include_last_state: bool = False) -> dict[str, Any]:
         """Parse trace mismatch output."""
         # Find all states with their l values
-        # Pattern: "State N: <...>" followed by "/\ l = M"
-        state_pattern = re.compile(r"State (\d+):.*?/\\ l = (\d+)", re.DOTALL)
+        # Pattern: "State N: <...>" followed by "/\ l = M" or "l = M"
+        state_pattern = re.compile(r"State (\d+):.*?(?:^|\n)\s*(?:/\\\s*)?l = (\d+)", re.DOTALL)
         states = state_pattern.findall(output)
 
         if not states:

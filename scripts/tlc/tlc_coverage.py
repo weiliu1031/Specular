@@ -31,15 +31,37 @@ Examples:
 import argparse
 import os
 import re
+import shutil
 import subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
 # Default paths (relative to script location)
-SCRIPT_DIR = Path(__file__).parent
-DEFAULT_TLA_JAR = SCRIPT_DIR.parent / "lib" / "tla2tools.jar"
-DEFAULT_COMMUNITY_JAR = SCRIPT_DIR.parent / "lib" / "CommunityModules-deps.jar"
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent.parent
+DEFAULT_TLA_JAR = PROJECT_ROOT / "lib" / "tla2tools.jar"
+DEFAULT_COMMUNITY_JAR = PROJECT_ROOT / "lib" / "CommunityModules-deps.jar"
+
+
+def find_native_tlx() -> str:
+    """Resolve native tlx binary (no JVM)."""
+    native_bin = os.environ.get("SPECULAR_NATIVE_BIN")
+    if native_bin:
+        candidate = Path(native_bin) / "tlx"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        raise FileNotFoundError(f"Expected executable tlx in SPECULAR_NATIVE_BIN: {candidate}")
+    for root_str in (os.environ.get("SPECULAR_ROOT"), str(PROJECT_ROOT)):
+        if not root_str:
+            continue
+        candidate = Path(root_str) / "_build" / "native" / "bin" / "tlx"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which("tlx")
+    if found:
+        return found
+    raise FileNotFoundError("Native tlx binary not found; set SPECULAR_NATIVE_BIN or install tlx onto PATH")
 
 # Regex to parse TLC coverage output
 COVERAGE_PATTERN = re.compile(r"line (\d+), col (\d+) to line (\d+), col (\d+) of module (\w+)>?:\s*(\d+)")
@@ -87,23 +109,19 @@ def run_tlc(
     if trace_file:
         env["JSON"] = str(trace_file.resolve())
 
-    # Build classpath: tla2tools.jar + optional CommunityModules (absolute paths)
-    cp = str(tla_jar.resolve())
-    if community_jar and community_jar.exists():
-        cp = f"{tla_jar.resolve()}:{community_jar.resolve()}"
-
+    del tla_jar, community_jar
+    tlx_bin = find_native_tlx()
     cmd = [
-        "java",
-        "-cp",
-        cp,
-        "tlc2.TLC",
+        tlx_bin,
+        "check",
+        "-tlc",
+        "-workers",
+        "1",
         "-coverage",
         "0",
         "-config",
         config_file,
-        "-noTE",
     ]
-    # For trace validation, suppress deadlock checking (trace terminates naturally)
     if trace_file:
         cmd.append("-deadlock")
     cmd.append(spec_file)

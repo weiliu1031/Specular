@@ -47,12 +47,14 @@ def runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[wrappers.RunModelCheckT
             monkeypatch.delenv(key)
     for key, value in fixture.env().items():
         monkeypatch.setenv(key, value)
+    monkeypatch.setenv("SPECULAR_NATIVE_BIN", str(fixture.bin))
     monkeypatch.setenv("SPECULAR_WORK_DIR", str(fixture.work))
     monkeypatch.setenv("SPECULAR_TLC_TOOL_OWNER", str(fixture.work / "agent.log"))
     java = fixture.bin / "java"
     java.write_text(
         '#!/bin/sh\nprintf \'TLC fixture output\\n\'\nsleep "${FAKE_JAVA_SECONDS:-0.3}"\nexit "${FAKE_JAVA_EXIT:-0}"\n'
     )
+    (fixture.bin / "tlx").symlink_to("java")
     try:
         yield fixture
     finally:
@@ -68,6 +70,34 @@ def runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[wrappers.RunModelCheckT
                 break
             time.sleep(0.05)
         fixture.doCleanups()
+
+
+def test_managed_tlc_task_runs_native_tlx_without_java(
+    runtime: wrappers.RunModelCheckTests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tlx = tasks.ROOT / "_build/native/bin/tlx"
+    if not tlx.is_file():
+        pytest.skip("requires built native tlx binary")
+    monkeypatch.delenv("SPECULAR_NATIVE_BIN", raising=False)
+    monkeypatch.delenv("SPECULAR_TLC_BACKEND", raising=False)
+    (runtime.bin / "tlx").unlink()
+    (runtime.bin / "java").unlink()
+    runtime.spec.write_text(
+        "---- MODULE MC ----\nEXTENDS Naturals\nVARIABLE x\n"
+        "Init == x = 0\nNext == x' = x + 1\nInv == x < 2\nSpec == Init /\\ [][Next]_x\n====\n"
+    )
+    runtime.config.write_text("SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n")
+
+    async def run_once() -> dict[str, Any]:
+        started = await tasks.start_tlc(**start_args(runtime))
+        return await tasks.wait_tlc([started["task_id"]], timeout_seconds=30, mode="all")
+
+    waited = asyncio.run(run_once())
+    assert waited["outcome"] == "finished"
+    (task,) = waited["tasks"]
+    assert task["status"] == "exited"
+    assert task["exit_code"] == 12
+    assert "tlx version" in Path(task["log_path"]).read_text()
 
 
 def start_args(runtime: wrappers.RunModelCheckTests) -> dict[str, Any]:

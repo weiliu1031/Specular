@@ -241,26 +241,57 @@ setup_python_tool_env() {
   print_success "$tool_name dependencies installed"
 }
 
-build_cfa_jar() {
+TLX_GIT_URL="https://github.com/tlaplus-x/tlx"
+TLX_GIT_REV="5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8"
+
+verify_native_backend() {
   local project_root="$1"
-  local cfa_dir="$2"
+  local native_root="$project_root/_build/native"
+  local tlx_bin=""
+  local sema_bin=""
 
-  if [[ ! -d "$cfa_dir" ]]; then
-    print_error "CFA tool directory not found: $cfa_dir"
-    exit 1
+  if [[ -n "${SPECULAR_NATIVE_BIN:-}" && -x "$SPECULAR_NATIVE_BIN/tlx" ]]; then
+    tlx_bin="$SPECULAR_NATIVE_BIN/tlx"
+    [[ -x "$SPECULAR_NATIVE_BIN/specular-sema" ]] && sema_bin="$SPECULAR_NATIVE_BIN/specular-sema"
+  elif [[ -x "$native_root/bin/tlx" ]]; then
+    tlx_bin="$native_root/bin/tlx"
+    [[ -x "$native_root/bin/specular-sema" ]] && sema_bin="$native_root/bin/specular-sema"
+  elif command_exists tlx; then
+    tlx_bin="$(command -v tlx)"
+    command_exists specular-sema && sema_bin="$(command -v specular-sema)"
   fi
 
-  if ! command_exists mvn; then
-    print_error "mvn is required to build the CFA jar for spec_analyzer"
-    exit 1
+  if [[ -z "$tlx_bin" ]]; then
+    if command_exists cargo; then
+      print_status "Installing native tlx ($TLX_GIT_REV) into $native_root..."
+      cargo install --locked --git "$TLX_GIT_URL" --rev "$TLX_GIT_REV" --root "$native_root" tlx-cli
+      tlx_bin="$native_root/bin/tlx"
+    else
+      print_error "Native tlx not found and 'cargo' is not installed."
+      print_error "Install Rust (https://rustup.rs) and re-run setup, or set SPECULAR_NATIVE_BIN."
+      exit 1
+    fi
   fi
 
-  print_status "Building CFA jar for spec_analyzer..."
-  (
-    cd "$cfa_dir"
-    mvn package -DskipTests
-  )
-  print_success "CFA jar built"
+  if [[ -z "$sema_bin" && -f "$project_root/tools/native-check/Cargo.toml" ]]; then
+    if command_exists cargo; then
+      print_status "Building native specular-sema into $native_root..."
+      cargo install --path "$project_root/tools/native-check" --root "$native_root"
+      sema_bin="$native_root/bin/specular-sema"
+    else
+      print_warning "Native specular-sema not found and 'cargo' is not installed; syntax/semantic checks need specular-sema."
+    fi
+  fi
+
+  if [[ -x "$tlx_bin" ]] && "$tlx_bin" --help >/dev/null 2>&1; then
+    print_success "Native tlx backend verified: $tlx_bin"
+  else
+    print_warning "Native tlx found at $tlx_bin but --help failed"
+  fi
+
+  if [[ -n "$sema_bin" && -x "$sema_bin" ]]; then
+    print_success "Native specular-sema verified: $sema_bin"
+  fi
 }
 
 # ─── Main ────────────────────────────────────────────────────────────────────
@@ -274,7 +305,6 @@ TRACE_DEBUGGER_DIR="$PROJECT_ROOT/tools/trace_debugger"
 TRACE_DEBUGGER_VENV="$TRACE_DEBUGGER_DIR/.venv"
 TRACE_DEBUGGER_PYTHON="$TRACE_DEBUGGER_VENV/bin/python"
 TRACE_DEBUGGER_SERVER="$TRACE_DEBUGGER_DIR/mcp_server.py"
-TOOLS_CFA_DIR="$PROJECT_ROOT/tools/cfa"
 SPEC_ANALYZER_DIR="$PROJECT_ROOT/tools/spec_analyzer"
 SPEC_ANALYZER_VENV="$SPEC_ANALYZER_DIR/.venv"
 SPEC_ANALYZER_PYTHON="$SPEC_ANALYZER_VENV/bin/python"
@@ -299,62 +329,15 @@ if ! command_exists python3; then
 fi
 print_success "Python found: $(python3 --version 2>&1)"
 
-if ! command_exists java; then
-  print_error "Java is required but not found"
-  exit 1
-fi
-print_success "Java found: $(java -version 2>&1 | head -n1)"
-
 if ! command_exists pip3; then
   print_error "pip3 is required but not found"
   exit 1
 fi
 print_success "pip3 found"
 
-# ─── TLA+ JARs ──────────────────────────────────────────────────────────────
+# ─── Native TLA+ backend (no JVM required) ───────────────────────────────────
 
-mkdir -p "$PROJECT_ROOT/lib"
-
-print_status "Setting up TLA+ jars..."
-
-if [[ ! -f "$PROJECT_ROOT/lib/tla2tools.jar" ]]; then
-  TLA_TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-  print_status "Downloading tla2tools.jar..."
-  if command_exists wget; then
-    wget -O "$PROJECT_ROOT/lib/tla2tools.jar" "$TLA_TOOLS_URL"
-  elif command_exists curl; then
-    curl -L -o "$PROJECT_ROOT/lib/tla2tools.jar" "$TLA_TOOLS_URL"
-  else
-    print_error "Need wget or curl to download tla2tools.jar"
-    exit 1
-  fi
-  print_success "Downloaded tla2tools.jar"
-else
-  print_success "tla2tools.jar already exists"
-fi
-
-if [[ ! -f "$PROJECT_ROOT/lib/CommunityModules-deps.jar" ]]; then
-  COMMUNITY_MODULES_URL="https://github.com/tlaplus/CommunityModules/releases/download/202505152026/CommunityModules-deps.jar"
-  print_status "Downloading CommunityModules-deps.jar..."
-  if command_exists wget; then
-    wget -O "$PROJECT_ROOT/lib/CommunityModules-deps.jar" "$COMMUNITY_MODULES_URL"
-  elif command_exists curl; then
-    curl -L -o "$PROJECT_ROOT/lib/CommunityModules-deps.jar" "$COMMUNITY_MODULES_URL"
-  else
-    print_error "Need wget or curl to download CommunityModules-deps.jar"
-    exit 1
-  fi
-  print_success "Downloaded CommunityModules-deps.jar"
-else
-  print_success "CommunityModules-deps.jar already exists"
-fi
-
-_tlc_out="$(java -cp "$PROJECT_ROOT/lib/tla2tools.jar" tlc2.TLC -help 2>&1 || true)"
-if echo "$_tlc_out" | grep -q "TLA+"; then
-  print_success "TLA+ tool invocation verified"
-else
-  print_warning "TLA+ verification command failed; check your Java/JAR setup"
-fi
+verify_native_backend "$PROJECT_ROOT"
 
 # ─── Python tool environments ────────────────────────────────────────────────
 
@@ -364,8 +347,6 @@ setup_python_tool_env \
   "$TRACE_DEBUGGER_VENV" \
   "$TRACE_DEBUGGER_PYTHON" \
   "$TRACE_DEBUGGER_DIR/requirements.txt"
-
-build_cfa_jar "$PROJECT_ROOT" "$TOOLS_CFA_DIR"
 
 setup_python_tool_env \
   "spec analyzer" \

@@ -124,7 +124,7 @@ This pipeline runs `claude --print` (non-interactive batch mode). The harness ex
 ```bash
 timeout 10m cargo test --test foo            # not just `cargo test --test foo`
 timeout 5m  make build                       # not just `make build`
-timeout 30m java tlc2.TLC ...                # TLC has its own -t flag too; outer timeout is belt-and-suspenders
+timeout 30m scripts/tlc/run_model_check.sh ... # wrapper has its own -t flag too; outer timeout is belt-and-suspenders
 ```
 
 Pick `N` from the expected runtime and available budget, allowing enough time for large builds or long tests. Investigate an unexpected timeout before retrying: distinguish slow progress, resource exhaustion, and a possible deadlock. A timeout alone does not establish a bug.

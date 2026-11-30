@@ -117,21 +117,16 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 RUNTIME_ROOT="$PROJECT_ROOT"
-if [ ! -f "$RUNTIME_ROOT/lib/tla2tools.jar" ] \
+if [ ! -f "$RUNTIME_ROOT/src/specular/tlc_resources.py" ] \
     && [ -n "${SPECULAR_ROOT:-}" ] \
-    && [ -f "$SPECULAR_ROOT/lib/tla2tools.jar" ]; then
+    && [ -f "$SPECULAR_ROOT/src/specular/tlc_resources.py" ]; then
     RUNTIME_ROOT="$(cd "$SPECULAR_ROOT" && pwd)" || {
         echo "Error: cannot resolve SPECULAR_ROOT: $SPECULAR_ROOT"
         exit 1
     }
 fi
-JAR_PATH="$RUNTIME_ROOT/lib/tla2tools.jar"
-COMMUNITY_MODULES="$RUNTIME_ROOT/lib/CommunityModules-deps.jar"
-
-if [ ! -f "$JAR_PATH" ]; then
-    echo "Error: tla2tools.jar not found at $JAR_PATH"
-    exit 1
-fi
+source "$RUNTIME_ROOT/scripts/tlc/native_backend.sh" || exit 1
+select_tlx "$RUNTIME_ROOT" || exit 1
 
 RESOURCE_GUARD="$RUNTIME_ROOT/src/specular/tlc_resources.py"
 if [ ! -f "$RESOURCE_GUARD" ]; then
@@ -158,10 +153,8 @@ elif [ -n "$MANAGED_LIFELINE_FD" ]; then
     exit 2
 fi
 
-# TLC resolves -workers auto once, at JVM startup. Resolve it with the same JVM
-# API for accounting, but continue passing "auto" to TLC itself.
-if [ "$WORKERS" = "auto" ]; then
-    RESOLVED_WORKERS="$(java "$RUNTIME_ROOT/scripts/tlc/PrintAvailableProcessors.java" 2>/dev/null)"
+if [[ "$WORKERS" == auto ]]; then
+    RESOLVED_WORKERS="${SPECULAR_TLC_AUTO_WORKERS:-$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)')}"
 else
     RESOLVED_WORKERS="$WORKERS"
 fi
@@ -218,55 +211,59 @@ fi
 echo "Log File:        $LOG_FILE"
 echo -e "${GREEN}================================${NC}"
 
-# Build TLC command with advanced JVM options
-TLC_CMD=(
-    java
-    -XX:+UseParallelGC
-    -Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.OffHeapDiskFPSet
-    "-XX:MaxDirectMemorySize=${OFFHEAP_MEMORY}"
-    "-Xmx${MEMORY}"
-    "-Xms${MEMORY}"
-)
-
-# Add cdot support if enabled
-if [ "$CDOT_MODE" = true ]; then
-    TLC_CMD+=(-Dtlc2.tool.impl.Tool.cdot=true)
+if [[ "$CDOT_MODE" == true || "$CONTINUE_ON_ERROR" == true || -n "$SIMULATE_FILE" ]]; then
+    echo "Error: tlx does not support -A, -C, or -f." >&2
+    exit 2
 fi
+# Bare sizes in the wrapper are bytes, whereas tlx reads them as MiB.
+memory_mib="$(PYTHONPATH="$RUNTIME_ROOT/src" python3 -c '
+import sys
+from specular.tlc_resources import parse_memory_size
+print((parse_memory_size(sys.argv[1]) + 2**20 - 1) // 2**20)
+' "$MEMORY")" || exit 2
+TLC_CMD=("$TLX_BIN" check -tlc -maxmem "$memory_mib")
+checker_workers="$RESOLVED_WORKERS"
 
-# Add classpath
-CP="$JAR_PATH"
-if [ -f "$COMMUNITY_MODULES" ]; then
-    CP="$COMMUNITY_MODULES:$CP"
+DEPTH_WRAPPER_TLA=""
+DEPTH_WRAPPER_CFG=""
+EFFECTIVE_SPEC="$SPEC_FILE"
+EFFECTIVE_CONFIG="$CONFIG_FILE"
+if [[ "$SIMULATE_MODE" == false && "$MAX_DEPTH" -gt 0 ]]; then
+    spec_dir="$(dirname "$SPEC_FILE")"
+    spec_mod="$(basename "${SPEC_FILE%.tla}")"
+    depth_mod="_SpecularDepth_$$"
+    DEPTH_WRAPPER_TLA="${spec_dir}/${depth_mod}.tla"
+    DEPTH_WRAPPER_CFG="${spec_dir}/${depth_mod}.cfg"
+    cat > "$DEPTH_WRAPPER_TLA" <<EOF
+---- MODULE ${depth_mod} ----
+EXTENDS ${spec_mod}, Naturals, TLC
+_SpecularMaxDepth == TLCGet("level") <= ${MAX_DEPTH}
+====
+EOF
+    cp "$CONFIG_FILE" "$DEPTH_WRAPPER_CFG"
+    printf '\nCONSTRAINT _SpecularMaxDepth\n' >> "$DEPTH_WRAPPER_CFG"
+    EFFECTIVE_SPEC="$DEPTH_WRAPPER_TLA"
+    EFFECTIVE_CONFIG="$DEPTH_WRAPPER_CFG"
 fi
-TLC_CMD+=(-cp "$CP" tlc2.TLC)
 
 # Add config file
-TLC_CMD+=(-config "$CONFIG_FILE")
+TLC_CMD+=(-config "$EFFECTIVE_CONFIG")
 
 # Add spec file
-TLC_CMD+=("$SPEC_FILE")
+TLC_CMD+=("$EFFECTIVE_SPEC")
 
 # Add workers
-TLC_CMD+=(-workers "$WORKERS")
+TLC_CMD+=(-workers "$checker_workers")
 
 # Add deadlock check
 if [ "$DEADLOCK_CHECK" = false ]; then
     TLC_CMD+=(-deadlock)
 fi
 
-# Add continue on error
-if [ "$CONTINUE_ON_ERROR" = true ]; then
-    TLC_CMD+=(-continue)
-fi
-
 # Mode-specific options
 if [ "$SIMULATE_MODE" = true ]; then
     # Simulation mode
-    if [ -n "$SIMULATE_FILE" ]; then
-        SIM_OPTS="num=$SIMULATE_NUM,file=$SIMULATE_FILE"
-    else
-        SIM_OPTS="num=$SIMULATE_NUM"
-    fi
+    SIM_OPTS="num=$SIMULATE_NUM"
     TLC_CMD+=(-simulate "$SIM_OPTS")
 
     # Simulation depth (optional)
@@ -275,13 +272,7 @@ if [ "$SIMULATE_MODE" = true ]; then
     fi
 else
     # Model checking mode
-    if [ $CHECKPOINT_MINUTES -gt 0 ]; then
-        TLC_CMD+=(-checkpoint "$CHECKPOINT_MINUTES")
-    fi
-
-    if [ $MAX_DEPTH -gt 0 ]; then
-        TLC_CMD+=(-depth "$MAX_DEPTH")
-    fi
+    TLC_CMD+=(-checkpoint "$CHECKPOINT_MINUTES")
 fi
 
 # Resolve the timeout here, but keep Java as the direct lease owner. A separate
@@ -295,7 +286,7 @@ fi
 
 # Add JSON dumptrace
 if [ "$JSON_DUMPTRACE" != "" ]; then
-    TLC_CMD+=(-dumptrace json "$JSON_DUMPTRACE")
+    TLC_CMD+=(-dumpTrace json "$JSON_DUMPTRACE")
 fi
 
 
@@ -352,7 +343,7 @@ cleanup() {
         python3 "$RESOURCE_GUARD" release --lease-file "$LEASE_FILE" >/dev/null 2>&1 \
             || echo "Warning: could not release TLC resource reservation." >&2
     fi
-    rm -rf "$CONTROL_DIR" "$METADIR"
+    rm -rf "$CONTROL_DIR" "$METADIR" "$DEPTH_WRAPPER_TLA" "$DEPTH_WRAPPER_CFG"
     exit "$rc"
 }
 trap cleanup EXIT

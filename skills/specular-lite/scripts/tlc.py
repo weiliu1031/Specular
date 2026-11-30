@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -13,6 +14,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from prepare import prepare
+
+
+def _heap_to_mib(value: str) -> int:
+    match = re.fullmatch(r"\s*(\d+)\s*([kmgtKMGT]?)[bB]?\s*", value)
+    if match is None:
+        raise ValueError(f"Invalid --heap size: {value}")
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    if amount <= 0:
+        raise ValueError(f"--heap must be positive: {value}")
+    if unit == "t":
+        return amount * 1024 * 1024
+    if unit == "g":
+        return amount * 1024
+    if unit == "m":
+        return amount
+    if unit == "k":
+        return max(1, (amount + 1023) // 1024)
+    return max(1, (amount + (1024 * 1024) - 1) // (1024 * 1024))
 
 
 def main() -> int:
@@ -43,13 +63,31 @@ def main() -> int:
     if any(argument.lower() == "-dumptrace" for argument in extra):
         parser.error("The runner already saves JSON counterexamples beside the log; omit -dumptrace")
     environment = prepare()
-    command = [str(environment["java"]), f"-Xmx{args.heap}", "-cp", os.pathsep.join(environment["jars"])]
-    command += ["tla2sany.SANY"] if args.mode == "parse" else ["tlc2.TLC", "-workers", str(args.workers)]
-    if args.mode == "check":
-        command += ["-dumptrace", "json", str(trace)]
-    if args.config and args.mode == "check":
-        command += ["-config", str(args.config)]
-    command += [*extra, spec.name]
+    if args.mode == "parse":
+        if environment.get("sema"):
+            command = [str(environment["sema"]), *extra, spec.name]
+        else:
+            command = [str(environment["tlx"]), "parse", *extra, spec.name]
+    else:
+        try:
+            heap_mib = _heap_to_mib(args.heap)
+        except ValueError as error:
+            parser.error(str(error))
+        command = [
+            str(environment["tlx"]),
+            "check",
+            "-tlc",
+            "-maxmem",
+            str(heap_mib),
+            "-workers",
+            str(args.workers),
+            "-dumpTrace",
+            "json",
+            str(trace),
+        ]
+        if args.config:
+            command += ["-config", str(args.config)]
+        command += [*extra, spec.name]
     record = {"command": command, "cwd": str(spec.parent), "started_at": datetime.now(timezone.utc).isoformat()}
     log.parent.mkdir(parents=True, exist_ok=True)
     interrupted_signal = signal.SIGINT

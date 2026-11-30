@@ -38,7 +38,7 @@ class RunModelCheckTests(unittest.TestCase):
 
         for relative in (
             "scripts/tlc/run_model_check.sh",
-            "scripts/tlc/PrintAvailableProcessors.java",
+            "scripts/tlc/native_backend.sh",
             "scripts/infra/start_background.sh",
         ):
             destination = self.root / relative
@@ -47,23 +47,16 @@ class RunModelCheckTests(unittest.TestCase):
         (self.root / "scripts/infra/run_model_check.sh").symlink_to("../tlc/run_model_check.sh")
         shutil.copy2(REPO_ROOT / "src/specular/tlc_resources.py", self.root / "src/specular/tlc_resources.py")
 
-        # The wrapper only checks that the jar exists; fake java never reads it.
-        (self.root / "lib/tla2tools.jar").touch()
         self.spec = self.work / "MC.tla"
         self.config = self.work / "MC.cfg"
         self.spec.write_text("---- MODULE MC ----\n====\n")
         self.config.write_text("SPECIFICATION Spec\n")
 
         self.java_log = self.root / "java.args"
-        fake_java = self.bin / "java"
-        fake_java.write_text(
+        fake_checker = self.bin / "tlx"
+        fake_checker.write_text(
             "#!/bin/sh\n"
             ': "${FAKE_JAVA_LOG:?}"\n'
-            'if [ "${1##*/}" = PrintAvailableProcessors.java ]; then\n'
-            '  [ -f "$1" ] || exit 91\n'
-            "  printf '6\\n'\n"
-            "  exit 0\n"
-            "fi\n"
             'printf \'%s\\n\' "$@" > "$FAKE_JAVA_LOG"\n'
             'if [ -n "${FAKE_JAVA_PID:-}" ]; then printf \'%s\\n\' "$$" > "$FAKE_JAVA_PID"; fi\n'
             'if [ "${FAKE_JAVA_HOLD:-0}" = 1 ]; then\n'
@@ -71,7 +64,8 @@ class RunModelCheckTests(unittest.TestCase):
             "fi\n"
             'exit "${FAKE_JAVA_EXIT:-0}"\n'
         )
-        fake_java.chmod(0o755)
+        fake_checker.chmod(0o755)
+        (self.bin / "java").symlink_to("tlx")
 
     def env(self, **updates: str) -> dict[str, str]:
         env = os.environ.copy()
@@ -95,6 +89,8 @@ class RunModelCheckTests(unittest.TestCase):
             {
                 "PATH": f"{self.bin}{os.pathsep}{env['PATH']}",
                 "SPECULAR_ROOT": str(self.root),
+                "SPECULAR_NATIVE_BIN": str(self.bin),
+                "SPECULAR_TLC_AUTO_WORKERS": "6",
                 "SPECULAR_TLC_MEMORY_LIMIT": "4G",
                 "SPECULAR_TLC_RESOURCE_DIR": str(self.root / "resources"),
                 "SPECULAR_TLC_SCOPE": str(self.root / "run"),
@@ -145,7 +141,40 @@ class RunModelCheckTests(unittest.TestCase):
         self.assertIn("aggregate workers would be 6, above 4", result.stdout)
         self.assertFalse(self.java_log.exists(), "Java must not start when admission is rejected")
 
-    def test_success_preserves_jvm_memory_flags_and_workers_auto(self) -> None:
+    def test_standalone_tlx_receives_search_budget_and_propagates_violation(self) -> None:
+        checker = self.bin / "tlx"
+        checker.write_text("""#!/bin/sh
+printf '%s\\n' "$@" > native.args
+exit 13
+""")
+        checker.chmod(0o755)
+        result = self.run_wrapper(self.env(SPECULAR_NATIVE_BIN=str(self.bin)), "native.log")
+
+        self.assertEqual(result.returncode, 13, result.stdout + result.stderr)
+        args = (self.work / "native.args").read_text().splitlines()
+        self.assertEqual(args[:4], ["check", "-tlc", "-maxmem", "1024"])
+        self.assertGreater(int(args[args.index("-workers") + 1]), 0)
+        self.assertFalse(self.java_log.exists())
+
+    def test_managed_run_also_uses_tlx_when_available(self) -> None:
+        checker = self.bin / "tlx"
+        checker.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > native-managed.args\nexit 0\n")
+        checker.chmod(0o755)
+        result = self.run_wrapper(
+            self.env(
+                SPECULAR_NATIVE_BIN=str(self.bin),
+                SPECULAR_WORK_DIR=str(self.work),
+                SPECULAR_RUN_DIR=str(self.root / "run"),
+            ),
+            "native-managed.log",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        args = (self.work / "native-managed.args").read_text().splitlines()
+        self.assertEqual(args[:4], ["check", "-tlc", "-maxmem", "1024"])
+        self.assertFalse(self.java_log.exists())
+
+    def test_success_preserves_native_memory_flags_and_resolved_workers(self) -> None:
         result = self.run_wrapper(self.env(), "accepted.log")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -153,11 +182,8 @@ class RunModelCheckTests(unittest.TestCase):
         self.assertIn("this request workers: 6 (auto)", result.stdout)
         self.assertIn("result: admitted", result.stdout)
         argv = self.java_log.read_text().splitlines()
-        self.assertIn("-XX:MaxDirectMemorySize=1G", argv)
-        self.assertIn("-Xmx1G", argv)
-        self.assertIn("-Xms1G", argv)
-        self.assertEqual(argv[argv.index("-workers") + 1], "auto")
-        self.assertEqual(argv[argv.index("-cp") + 1], str(self.root / "lib/tla2tools.jar"))
+        self.assertEqual(argv[:4], ["check", "-tlc", "-maxmem", "1024"])
+        self.assertEqual(argv[argv.index("-workers") + 1], "6")
 
     def test_specular_root_relocation_uses_one_runtime_root(self) -> None:
         relocated_wrapper = self.root / "relocated/scripts/tlc/run_model_check.sh"
@@ -176,7 +202,7 @@ class RunModelCheckTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         argv = self.java_log.read_text().splitlines()
-        self.assertEqual(argv[argv.index("-cp") + 1], str(self.root / "lib/tla2tools.jar"))
+        self.assertEqual(argv[:4], ["check", "-tlc", "-maxmem", "1024"])
 
     def test_tlc_exit_code_is_preserved_and_reservation_released(self) -> None:
         result = self.run_wrapper(self.env(FAKE_JAVA_EXIT="12"), "violation.log")
@@ -341,13 +367,16 @@ class RunModelCheckTests(unittest.TestCase):
         self.assertFalse(self.java_log.exists(), "Java must not start when background admission is rejected")
 
     def test_background_auto_worker_probe_uses_tlc_script_path(self) -> None:
+        expected_workers = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        if expected_workers < 2:
+            self.skipTest("requires at least 2 CPUs to test auto-worker rejection")
         result, pid_file = self.run_background(
-            self.env(SPECULAR_TLC_AUTO_WORKERS="", SPECULAR_TLC_WORKER_LIMIT="4"),
+            self.env(SPECULAR_TLC_AUTO_WORKERS="", SPECULAR_TLC_WORKER_LIMIT=str(expected_workers - 1)),
             "background-probe-rejected.log",
         )
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("this request workers: 6 (auto)", result.stdout)
+        self.assertIn(f"this request workers: {expected_workers} (auto)", result.stdout)
         self.assertFalse(pid_file.exists())
         self.assertFalse(self.java_log.exists(), "worker probe must not start TLC")
 

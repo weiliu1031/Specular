@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Prepare Specular Lite's local resources and user-local TLA+ runtime."""
+"""Prepare Specular Lite's local resources and native no-JVM TLA+ runtime."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -15,30 +13,11 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
-from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 SKILL = Path(__file__).resolve().parents[1]
-JAVA_RELEASE = "21.0.12.1_1"
-JAVA_BASE = "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1%2B1"
-JAVA_HASHES = {
-    ("linux", "x64"): "2413149700df0f7d440500a84a8f764c535f21e5a5e87d38328b64eec2c5b500",
-    ("linux", "aarch64"): "14be1f35ebdbd1f6e8d57eb911a3ffb74d6d9aa255abc5daf2b1302002cf2cf2",
-    ("mac", "x64"): "6717ec641fd9ce0bb209ca083ee23b42202ac68cb6fcc5753496e0e4a0f41989",
-    ("mac", "aarch64"): "dec50fc6f9fcd4fe3ae8cabf5a5fa68f6afc48841f7698e468e9aa5d54beed84",
-    ("windows", "x64"): "d35f31e712f0fcf6ac5a093edc90204fbff22f720ba3950bd09d331d5e621636",
-    ("windows", "aarch64"): "e82cc17e0bf89a25b0b0ed106d072f2ea420587d0a6870534b71b1dce3ae28c3",
-}
-# Upstream rebuilds this release asset in place, so it cannot be pinned. It is
-# downloaded once and the cached copy is reused; delete the cached jar to update TLC.
-TLA2TOOLS = ("tla2tools-1.8.0.jar", "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar")
-JARS = (
-    (
-        "CommunityModules-202505152026.jar",
-        "https://github.com/tlaplus/CommunityModules/releases/download/202505152026/CommunityModules-deps.jar",
-        "044e8ecdfbca92d51d7eb4469422c2a7da1fe25dc8ad39c4a90e6622d6da4d99",
-    ),
-)
+TLX_GIT_URL = "https://github.com/tlaplus-x/tlx"
+TLX_GIT_REV = "5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8"
 
 
 def cache_dir() -> Path:
@@ -57,57 +36,6 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def fetch(url: str, destination: Path, accept: Callable[[Path], bool], rejection: str) -> Path:
-    """Download url and install it at destination only if accept() approves it."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Preparing {destination.name}...", file=sys.stderr, flush=True)
-    request = urllib.request.Request(url, headers={"User-Agent": "Specular-Lite"})
-    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                shutil.copyfileobj(response, stream)
-        except BaseException:
-            stream.close()
-            temporary.unlink(missing_ok=True)
-            raise
-    try:
-        if not accept(temporary):
-            raise RuntimeError(rejection)
-        temporary.replace(destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return destination
-
-
-def download(url: str, destination: Path, expected_hash: str) -> Path:
-    if destination.is_file() and sha256(destination) == expected_hash:
-        return destination
-    return fetch(
-        url,
-        destination,
-        lambda path: sha256(path) == expected_hash,
-        f"Checksum mismatch for {destination.name}; download was not installed",
-    )
-
-
-def is_tla2tools(path: Path) -> bool:
-    try:
-        with zipfile.ZipFile(path) as jar:
-            jar.getinfo("tlc2/TLC.class")
-    except (OSError, KeyError, zipfile.BadZipFile):
-        return False
-    return True
-
-
-def ensure_tla2tools() -> Path:
-    name, url = TLA2TOOLS
-    destination = cache_dir() / name
-    if is_tla2tools(destination):
-        return destination
-    return fetch(url, destination, is_tla2tools, f"{name} download is not a TLA+ tools jar; it was not installed")
-
-
 def archive_path(root: Path, name: str) -> Path:
     relative = PurePosixPath(name)
     if relative.is_absolute() or ".." in relative.parts or "\\" in name or ":" in name:
@@ -119,7 +47,7 @@ def archive_path(root: Path, name: str) -> Path:
 
 
 def extract_archive(archive: Path, destination: Path) -> None:
-    """Extract regular files and safe JRE links, including on Python 3.10."""
+    """Extract regular files and safe relative links, including on Python 3.10."""
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as bundle:
             for member in bundle.infolist():
@@ -149,7 +77,6 @@ def extract_archive(archive: Path, destination: Path) -> None:
                 links.append((target, member.linkname))
             else:
                 raise ValueError(f"Unsupported archive member: {member.name}")
-        # Defer links so file writes never traverse an archive-created symlink.
         for target, link in links:
             if Path(link).is_absolute() or not (target.parent / link).resolve().is_relative_to(destination.resolve()):
                 raise ValueError(f"Unsafe archive link: {link}")
@@ -169,7 +96,6 @@ def unpack(archive: Path, destination: Path) -> Path:
         try:
             staged.rename(destination)
         except OSError:
-            # Concurrent first use may have installed the same immutable bundle.
             if not (destination / ".complete").is_file():
                 raise
     return destination
@@ -182,56 +108,127 @@ def ensure_shared() -> Path:
     return unpack(archive, cache_dir() / f"shared-{sha256(archive)}")
 
 
-def java_works(executable: str) -> bool:
-    try:
-        result = subprocess.run([executable, "-version"], capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    version = re.search(r'version\s+"(\d+)', result.stdout + result.stderr)
-    return result.returncode == 0 and version is not None and int(version.group(1)) >= 21
+def _executable(path: Path) -> str | None:
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path.resolve())
+    return None
 
 
-def ensure_java() -> str:
-    override = os.environ.get("SPECULAR_LITE_JAVA")
-    if override:
-        resolved = shutil.which(override)
-        if resolved is not None:
-            resolved = str(Path(resolved).resolve())
-        if resolved is None or not java_works(resolved):
-            raise RuntimeError(f"SPECULAR_LITE_JAVA is not a working Java 21+: {override}")
-        return resolved
-    candidates = []
-    executable = "java.exe" if os.name == "nt" else "java"
-    if os.environ.get("JAVA_HOME"):
-        candidates.append(str(Path(os.environ["JAVA_HOME"]) / "bin" / executable))
-    system_java = shutil.which("java")
-    if system_java:
-        candidates.append(system_java)
-    for candidate in candidates:
-        if java_works(candidate):
-            return str(Path(candidate).resolve())
-    system = {"Linux": "linux", "Darwin": "mac", "Windows": "windows"}.get(platform.system())
-    machine = platform.machine().lower()
-    architecture = {"x86_64": "x64", "amd64": "x64", "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
-    checksum = JAVA_HASHES.get((system, architecture))
-    if checksum is None:
-        raise RuntimeError("No bundled JRE for this platform; prepare Java 21+ and set SPECULAR_LITE_JAVA")
-    suffix = "zip" if system == "windows" else "tar.gz"
-    filename = f"OpenJDK21U-jre_{architecture}_{system}_hotspot_{JAVA_RELEASE}.{suffix}"
-    archive = download(f"{JAVA_BASE}/{filename}", cache_dir() / "downloads" / filename, checksum)
-    root = unpack(archive, cache_dir() / f"java-{JAVA_RELEASE}-{system}-{architecture}")
-    for candidate in root.rglob(executable):
-        if candidate.parent.name == "bin" and java_works(str(candidate)):
-            return str(candidate)
-    raise RuntimeError(f"Downloaded Java could not run on this system; inspect {root}")
+def _install_native_into_cache(tlx_name: str, sema_name: str) -> tuple[str, str | None]:
+    """Install native tlx (and specular-sema if source is present) into cache_dir()/native."""
+    native_root = cache_dir() / "native"
+    native_bin = native_root / "bin"
+    cached_tlx = _executable(native_bin / tlx_name)
+    cached_sema = _executable(native_bin / sema_name)
+    if cached_tlx is not None:
+        return cached_tlx, cached_sema
+
+    bundle_url = os.environ.get("SPECULAR_NATIVE_BUNDLE_URL")
+    if bundle_url:
+        print(f"Downloading native bundle from {bundle_url}...", file=sys.stderr, flush=True)
+        request = urllib.request.Request(bundle_url, headers={"User-Agent": "Specular-Lite"})
+        native_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=native_root, suffix=".tar.gz", delete=False) as stream:
+            tmp_archive = Path(stream.name)
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    shutil.copyfileobj(response, stream)
+            except BaseException:
+                stream.close()
+                tmp_archive.unlink(missing_ok=True)
+                raise
+        try:
+            unpack(tmp_archive, native_root / "bundle")
+        finally:
+            tmp_archive.unlink(missing_ok=True)
+        for found in (native_root / "bundle").rglob(tlx_name):
+            if found.is_file() and os.access(found, os.X_OK):
+                return str(found.resolve()), _executable(found.parent / sema_name)
+        raise RuntimeError(f"Downloaded native bundle did not contain an executable {tlx_name}")
+
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        raise RuntimeError(
+            "Native TLA+ checker 'tlx' not found and 'cargo' is not on PATH. "
+            "Install Rust (https://rustup.rs), set SPECULAR_NATIVE_BIN, or set SPECULAR_NATIVE_BUNDLE_URL."
+        )
+
+    print(f"Installing native tlx ({TLX_GIT_REV[:10]}) into {native_root}...", file=sys.stderr, flush=True)
+    subprocess.run(
+        [
+            cargo,
+            "install",
+            "--locked",
+            "--git",
+            TLX_GIT_URL,
+            "--rev",
+            TLX_GIT_REV,
+            "--root",
+            str(native_root),
+            "tlx-cli",
+        ],
+        check=True,
+    )
+    tlx = _executable(native_bin / tlx_name)
+    if tlx is None:
+        raise RuntimeError(f"cargo install succeeded but {native_bin / tlx_name} was not found")
+
+    sema_src = SKILL.parents[1] / "tools" / "native-check" if len(SKILL.parents) >= 2 else None
+    if sema_src is not None and (sema_src / "Cargo.toml").is_file() and _executable(native_bin / sema_name) is None:
+        print(f"Building native specular-sema into {native_root}...", file=sys.stderr, flush=True)
+        subprocess.run(
+            [cargo, "install", "--path", str(sema_src), "--root", str(native_root)],
+            check=True,
+        )
+    return tlx, _executable(native_bin / sema_name)
+
+
+def find_native_tools() -> tuple[str, str | None]:
+    """Resolve or auto-install native ``tlx`` (and optional ``specular-sema``)."""
+    suffix = ".exe" if os.name == "nt" else ""
+    tlx_name = f"tlx{suffix}"
+    sema_name = f"specular-sema{suffix}"
+    native_bin = os.environ.get("SPECULAR_NATIVE_BIN")
+    if native_bin:
+        directory = Path(native_bin).expanduser().resolve()
+        tlx = _executable(directory / tlx_name)
+        if tlx is None:
+            raise RuntimeError(f"SPECULAR_NATIVE_BIN does not contain an executable {tlx_name}: {directory}")
+        return tlx, _executable(directory / sema_name)
+    candidates: list[Path] = []
+    specular_root = os.environ.get("SPECULAR_ROOT")
+    if specular_root:
+        candidates.append(Path(specular_root).expanduser() / "_build" / "native" / "bin")
+    if len(SKILL.parents) >= 2:
+        candidates.append(SKILL.parents[1] / "_build" / "native" / "bin")
+    candidates.append(cache_dir() / "native" / "bin")
+    for directory in candidates:
+        tlx = _executable(directory / tlx_name)
+        if tlx is not None:
+            return tlx, _executable(directory / sema_name)
+    path_tlx = shutil.which(tlx_name)
+    if path_tlx is not None:
+        tlx = str(Path(path_tlx).resolve())
+        sema = _executable(Path(tlx).parent / sema_name)
+        if sema is None:
+            path_sema = shutil.which(sema_name)
+            sema = str(Path(path_sema).resolve()) if path_sema is not None else None
+        return tlx, sema
+    return _install_native_into_cache(tlx_name, sema_name)
 
 
 def prepare() -> dict[str, object]:
     shared = ensure_shared()
-    java = ensure_java()
-    jars = [str(ensure_tla2tools())]
-    jars += [str(download(url, cache_dir() / name, checksum)) for name, url, checksum in JARS]
-    return {"java": java, "jars": jars, "shared": str(shared), "guides": str(shared / "skills")}
+    tlx, sema = find_native_tools()
+    result: dict[str, object] = {
+        "backend": "native",
+        "tlx": tlx,
+        "shared": str(shared),
+        "guides": str(shared / "skills"),
+    }
+    if sema is not None:
+        result["sema"] = sema
+    return result
 
 
 if __name__ == "__main__":

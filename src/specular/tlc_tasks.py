@@ -104,10 +104,9 @@ def prepare_environment(env: dict[str, str], log: Path, root: Path = ROOT) -> No
         if key
         in {
             "PATH",
-            "JAVA_HOME",
-            "JAVA_TOOL_OPTIONS",
             "TMPDIR",
             "TLC_STATE_DIR",
+            "SPECULAR_NATIVE_BIN",
             "SPECULAR_RUN_DIR",
             "SPECULAR_WORK_DIR",
             "SPECULAR_STOP_GATE_WORK_DIR",

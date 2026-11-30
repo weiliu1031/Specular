@@ -156,17 +156,18 @@ class TestSetupAgentDetection(unittest.TestCase):
 
         for relative in (
             Path("tools/trace_debugger"),
-            Path("tools/cfa"),
             Path("tools/spec_analyzer"),
             Path("tools/inv_checking_tool"),
             Path("tools/context_control"),
             Path("tools/tlc_tools"),
             Path("skills"),
-            Path("lib"),
+            Path("_build/native/bin"),
         ):
             (root / relative).mkdir(parents=True)
-        (root / "lib/tla2tools.jar").touch()
-        (root / "lib/CommunityModules-deps.jar").touch()
+        for native_tool in ("tlx", "specular-sema"):
+            binary = root / "_build/native/bin" / native_tool
+            binary.write_text("#!/bin/bash\nexit 0\n")
+            binary.chmod(0o755)
         shutil.copy2(
             REPO_ROOT / "tools/context_control/requirements.txt", root / "tools/context_control/requirements.txt"
         )

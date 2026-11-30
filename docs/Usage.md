@@ -34,6 +34,36 @@ Some frontier models apply stricter cyber-safety access checks during the `confi
 
 Model checking can be long-running and memory-intensive. On machines with limited memory, you can run more TLC simulations or configure TLC to offload state data to disk. Limited memory may constrain model checking, but it does not prevent you from using Specular, and we plan to improve resource handling and provide more support for resource-constrained machines in future releases.
 
+### Native no-JVM backend (`tlx` and `specular-sema`)
+
+`specular run`, `specular-lite`, and the standalone model/trace scripts use the
+native Rust checker (`tlx`) and semantic parser (`specular-sema`) by default when
+installed, without requiring a JDK or TLC jars. From the repository root, install
+the tested `tlx` revision with Cargo (the verified build used Rust 1.94.1):
+
+```bash
+cargo install --locked --git https://github.com/tlaplus-x/tlx \
+  --rev 5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8 --root "$PWD/_build/native" tlx-cli
+scripts/tlc/run_model_check.sh -s MC.tla -c MC.cfg -m 128M -M 32M -w 1
+scripts/tlc/validate.sh -p 2 -s Trace.tla -c Trace.cfg run1.ndjson run2.ndjson
+```
+
+Set `SPECULAR_NATIVE_BIN` to the directory containing `tlx` (and `specular-sema`)
+to select a specific installation. Otherwise Specular looks for
+`_build/native/bin/`, then falls back to the bundled TLC/SANY jars, then `PATH`.
+An explicit `TOOLDIR` in `validate.sh` or `SPECULAR_LITE_JAVA` in `specular-lite`
+selects the Java toolchain.
+
+The model script passes `-m` as the tlx search budget (rounded up to MiB).
+The existing reservation still counts `-m + -M`. Exhaustive depth bounds (`-d`)
+are enforced via `CONSTRAINT TLCGet("level") <= N`. The tlx backend reports an
+error for action composition mode (`-A`), continuing after errors (`-C`), or
+simulation trace file output (`-f`).
+Simulation depth (`-S -p`) and JSON counterexample output (`-j`) are supported.
+The trace validator passes each NDJSON path in `JSON` and uses the checker's
+exit status. Models using additional Java module overrides require native
+equivalents. See the [compatibility notes for the tested revision](https://github.com/tlaplus-x/tlx/blob/5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8/docs/compat.md).
+
 ### Optional sandbox dependencies
 
 The agent sandbox is **disabled by default** and its dependencies are **not installed** by `specular setup`. Normal runs do not need SRT or Bubblewrap.

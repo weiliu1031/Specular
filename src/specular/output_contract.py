@@ -125,64 +125,67 @@ def _has_content(path: Path) -> bool:
         return False
 
 
+def _native_sema(roots: list[Path]) -> str | None:
+    """Resolve the native ``specular-sema`` checker when available."""
+    native_bin = os.environ.get("SPECULAR_NATIVE_BIN")
+    if native_bin:
+        candidate = Path(native_bin) / "specular-sema"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        raise SanyUnavailable(f"specular-sema not found in {native_bin}")
+    for root in roots:
+        candidate = root / "_build" / "native" / "bin" / "specular-sema"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def sany_tools() -> tuple[str, list[Path]]:
-    """``java`` and the TLA+ tool jars, resolved like ``scripts/tlc/run_model_check.sh``."""
+    """Resolve the native ``specular-sema`` parser/semantic checker."""
     roots = [_ROOT]
     env_root = os.environ.get("SPECULAR_ROOT")
     if env_root and Path(env_root) != _ROOT:
         roots.append(Path(env_root))
-    for root in roots:
-        jar = root / "lib" / "tla2tools.jar"
-        if jar.is_file():
-            community = root / "lib" / "CommunityModules-deps.jar"
-            jars = [jar, community] if community.is_file() else [jar]
-            break
-    else:
-        searched = " and ".join(str(root / "lib") for root in roots)
-        raise SanyUnavailable(f"tla2tools.jar not found in {searched} (scripts/infra/setup.sh installs it)")
-    java = shutil.which("java")
-    if java is None:
-        raise SanyUnavailable("java was not found on PATH")
-    return java, jars
+    sema = _native_sema(roots)
+    if sema is not None:
+        return sema, []
+    path_sema = shutil.which("specular-sema")
+    if path_sema is not None:
+        return path_sema, []
+    searched = " and ".join(str(root / "_build" / "native" / "bin") for root in roots)
+    raise SanyUnavailable(f"specular-sema not found in {searched} or on PATH")
 
 
-def sany_command(java: str, jars: list[Path], module: str) -> list[str]:
-    return [java, "-cp", os.pathsep.join(str(jar) for jar in jars), "tla2sany.SANY", module]
+def sany_command(tool: str, jars: list[Path], module: str) -> list[str]:
+    del jars
+    return [tool, module]
 
 
-def sany_problem(spec_dir: Path, module: str, java: str, jars: list[Path]) -> str | None:
-    """Parse one module with SANY in ``spec_dir``; return the problem or None."""
-    command = sany_command(java, jars, module)
-    # SANY unpacks its standard modules below java.io.tmpdir; keep that under TMPDIR.
-    with tempfile.TemporaryDirectory(prefix="specular-sany-") as scratch:
-        try:
-            result = subprocess.run(
-                [command[0], f"-Djava.io.tmpdir={scratch}", *command[1:]],
-                cwd=spec_dir,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=SANY_TIMEOUT_S,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise SanyUnavailable(f"SANY did not finish {module} within {SANY_TIMEOUT_S}s") from exc
-        except OSError as exc:
-            raise SanyUnavailable(f"cannot run SANY: {exc}") from exc
-    output = result.stdout + result.stderr
-    if "****** SANY" not in output:
-        # Every SANY run prints its banner first; without it Java did not start SANY (e.g. a broken jar).
-        first = next((line.strip() for line in output.splitlines() if line.strip()), f"exit {result.returncode}")
-        raise SanyUnavailable(f"SANY did not start: {first}")
-    # Some SANY releases exit 0 after semantic errors; their error count still shows them.
-    if result.returncode == 0 and _SANY_ERRORS.search(output) is None:
+def sany_problem(spec_dir: Path, module: str, tool: str, jars: list[Path]) -> str | None:
+    """Parse one module with native ``specular-sema`` in ``spec_dir``; return the problem or None."""
+    command = sany_command(tool, jars, module)
+    try:
+        result = subprocess.run(
+            command,
+            cwd=spec_dir,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=SANY_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SanyUnavailable(f"SANY did not finish {module} within {SANY_TIMEOUT_S}s") from exc
+    except OSError as exc:
+        raise SanyUnavailable(f"cannot run SANY: {exc}") from exc
+    if result.returncode == 0:
         return None
-    lines = [line.rstrip() for line in output.splitlines() if line.strip() and not line.startswith(_SANY_NOISE)]
+    output = result.stdout + result.stderr
+    lines = [line.rstrip() for line in output.splitlines() if line.strip()]
     detail = "\n".join(f"    {line}" for line in lines[-20:]) or "    (no output)"
     rerun = f"cd {shlex.quote(str(spec_dir))} && {shlex.join(command)}"
-    status = f"exit {result.returncode}" if result.returncode else "semantic errors"
     return (
-        f"`spec/{module}` does not parse with SANY ({status}). "
+        f"`spec/{module}` does not parse with SANY (exit {result.returncode}). "
         f"Fix the errors it reports; rerun the check with `{rerun}`:\n{detail}"
     )
 

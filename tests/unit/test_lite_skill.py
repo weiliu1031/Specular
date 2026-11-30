@@ -1,10 +1,8 @@
-"""Standalone Lite installation, runtime preparation, and process evidence."""
+"""Standalone Lite installation, native no-JVM preparation, and process evidence."""
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
-import io
 import json
 import os
 import shutil
@@ -43,13 +41,6 @@ class LiteSkillTests(unittest.TestCase):
         self.environment = {**os.environ, "SPECULAR_LITE_CACHE": str(self.cache)}
         self.prepare = load_module(self.installed / "scripts/prepare.py")
 
-    @staticmethod
-    def jar_bytes(member: str = "tlc2/TLC.class") -> bytes:
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as jar:
-            jar.writestr(member, "fixture")
-        return buffer.getvalue()
-
     def test_bundle_matches_shared_sources(self) -> None:
         bundler = load_module(ROOT / "scripts/infra/bundle_lite.py")
         self.assertEqual((self.installed / "assets/shared.zip").read_bytes(), bundler.bundle())
@@ -79,133 +70,53 @@ class LiteSkillTests(unittest.TestCase):
             "bug-classification/guide.md",
         ):
             self.assertEqual((guides / path).read_bytes(), (ROOT / "skills" / path).read_bytes())
-        self.assertFalse(list(self.cache.glob("*.jar")))
 
-    def test_preparation_reuses_valid_runtime_offline(self) -> None:
-        self.cache.mkdir()
-        tla2tools = self.cache / "tla2tools-1.8.0.jar"
-        tla2tools.write_bytes(self.jar_bytes())
-        jar = self.cache / "test.jar"
-        jar.write_bytes(b"pinned jar")
-        checksum = hashlib.sha256(jar.read_bytes()).hexdigest()
-        with (
-            mock.patch.dict(os.environ, self.environment),
-            mock.patch.object(self.prepare, "ensure_java", return_value="/existing/java"),
-            mock.patch.object(self.prepare, "JARS", [(jar.name, "https://unused.invalid/jar", checksum)]),
-            mock.patch.object(self.prepare.urllib.request, "urlopen", side_effect=AssertionError("network used")),
-        ):
-            first = self.prepare.prepare()
-            second = self.prepare.prepare()
-        self.assertEqual(first, second)
-        self.assertEqual(first["jars"], [str(tla2tools), str(jar)])
-        self.assertTrue((Path(first["guides"]) / "code_analysis/guide.md").is_file())
+    @unittest.skipUnless(os.name == "posix", "fixture uses POSIX executables")
+    def test_preparation_resolves_native_tools_without_jvm(self) -> None:
+        native_bin = self.root / "native bin"
+        native_bin.mkdir()
+        tlx = native_bin / "tlx"
+        sema = native_bin / "specular-sema"
+        for binary in (tlx, sema):
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+        env = {**self.environment, "SPECULAR_NATIVE_BIN": str(native_bin)}
+        with mock.patch.dict(os.environ, env):
+            prepared = self.prepare.prepare()
+        self.assertEqual(prepared["backend"], "native")
+        self.assertEqual(prepared["tlx"], str(tlx.resolve()))
+        self.assertEqual(prepared["sema"], str(sema.resolve()))
+        self.assertTrue((Path(prepared["guides"]) / "code_analysis/guide.md").is_file())
 
-    def test_download_rejects_checksum_mismatch_without_overwriting(self) -> None:
-        destination = self.root / "tool.jar"
-        destination.write_bytes(b"previous")
-        with (
-            mock.patch.object(self.prepare.urllib.request, "urlopen", return_value=io.BytesIO(b"corrupt")),
-            self.assertRaisesRegex(RuntimeError, "Checksum mismatch"),
-        ):
-            self.prepare.download("https://example.invalid/tool", destination, "0" * 64)
-        self.assertEqual(destination.read_bytes(), b"previous")
-        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["installed skill", "tool.jar"])
-
-    def test_tla2tools_is_downloaded_once_then_reused_offline(self) -> None:
-        cached = self.cache / "tla2tools-1.8.0.jar"
-        with (
-            mock.patch.dict(os.environ, self.environment),
-            mock.patch.object(
-                self.prepare.urllib.request, "urlopen", return_value=io.BytesIO(self.jar_bytes())
-            ) as network,
-        ):
-            self.assertEqual(self.prepare.ensure_tla2tools(), cached)
-        network.assert_called_once()
-        with (
-            mock.patch.dict(os.environ, self.environment),
-            mock.patch.object(self.prepare.urllib.request, "urlopen", side_effect=AssertionError("network used")),
-        ):
-            self.assertEqual(self.prepare.ensure_tla2tools(), cached)
-        self.assertEqual(cached.read_bytes(), self.jar_bytes())
-
-    def test_broken_cached_tla2tools_is_downloaded_again(self) -> None:
-        self.cache.mkdir()
-        cached = self.cache / "tla2tools-1.8.0.jar"
-        cached.write_bytes(b"truncated")
-        with (
-            mock.patch.dict(os.environ, self.environment),
-            mock.patch.object(self.prepare.urllib.request, "urlopen", return_value=io.BytesIO(self.jar_bytes())),
-        ):
-            self.assertEqual(self.prepare.ensure_tla2tools(), cached)
-        self.assertEqual(cached.read_bytes(), self.jar_bytes())
-
-    def test_tla2tools_download_without_tlc_is_not_installed(self) -> None:
-        with (
-            mock.patch.dict(os.environ, self.environment),
-            mock.patch.object(
-                self.prepare.urllib.request, "urlopen", return_value=io.BytesIO(self.jar_bytes("README"))
-            ),
-            self.assertRaisesRegex(RuntimeError, "not a TLA\\+ tools jar"),
-        ):
-            self.prepare.ensure_tla2tools()
-        self.assertEqual(list(self.cache.iterdir()), [])
-
-    @unittest.skipUnless(os.name == "posix", "fixture uses a POSIX executable")
-    def test_java_override_resolves_and_validates_the_executable_used_later(self) -> None:
-        bin_dir = self.root / "java bin"
-        bin_dir.mkdir()
-        java = bin_dir / "java"
-        java.write_text("#!/bin/sh\necho 'openjdk version \"21.0.12\"' >&2\n")
-        java.chmod(0o755)
-        execution_dir = self.root / "model directory"
-        execution_dir.mkdir()
-        for override in ("java", str(java), os.path.relpath(java)):
-            with (
-                self.subTest(override=override),
-                mock.patch.dict(os.environ, {"PATH": str(bin_dir), "SPECULAR_LITE_JAVA": override}),
-                mock.patch.object(self.prepare, "java_works", wraps=self.prepare.java_works) as probe,
-            ):
-                resolved = self.prepare.ensure_java()
-                self.assertEqual(resolved, str(java.resolve()))
-                probe.assert_called_once_with(resolved)
-                result = subprocess.run([resolved, "-version"], cwd=execution_dir, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn('version "21.', result.stderr)
-
-    @unittest.skipUnless(os.name == "posix", "fixture uses a POSIX executable")
-    def test_invalid_java_override_does_not_fall_back_to_a_download(self) -> None:
-        java = self.root / "old-java"
-        java.write_text("#!/bin/sh\necho 'openjdk version \"17.0.1\"' >&2\n")
-        java.chmod(0o755)
-        for override in ("missing-java", str(java)):
-            with (
-                self.subTest(override=override),
-                mock.patch.dict(os.environ, {"PATH": str(self.root), "SPECULAR_LITE_JAVA": override}),
-                mock.patch.object(self.prepare, "download", side_effect=AssertionError("unexpected fallback")),
-                self.assertRaisesRegex(RuntimeError, "SPECULAR_LITE_JAVA is not a working Java 21"),
-            ):
-                self.prepare.ensure_java()
-
-    @unittest.skipUnless(os.name == "posix", "fixture uses a POSIX executable")
-    def test_missing_java_is_prepared_without_system_install(self) -> None:
-        archive = self.root / "jre.tar.gz"
-        executable = b"#!/bin/sh\necho 'openjdk version \"21.0.12\"' >&2\n"
-        with tarfile.open(archive, "w:gz") as bundle:
-            entry = tarfile.TarInfo("jre/bin/java")
-            entry.size = len(executable)
-            entry.mode = 0o755
-            bundle.addfile(entry, io.BytesIO(executable))
-        checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+    def test_preparation_fails_cleanly_when_native_tlx_and_cargo_missing(self) -> None:
         with (
             mock.patch.dict(os.environ, {"SPECULAR_LITE_CACHE": str(self.cache), "PATH": ""}, clear=True),
-            mock.patch.object(self.prepare.platform, "system", return_value="Linux"),
-            mock.patch.object(self.prepare.platform, "machine", return_value="x86_64"),
-            mock.patch.object(self.prepare, "JAVA_HASHES", {("linux", "x64"): checksum}),
-            mock.patch.object(self.prepare.urllib.request, "urlopen", return_value=io.BytesIO(archive.read_bytes())),
+            self.assertRaisesRegex(RuntimeError, "Native TLA\\+ checker 'tlx' not found"),
         ):
-            java = Path(self.prepare.ensure_java())
-        self.assertTrue(java.is_relative_to(self.cache))
-        self.assertTrue(self.prepare.java_works(str(java)))
+            self.prepare.prepare()
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses POSIX executables")
+    def test_preparation_auto_installs_tlx_via_cargo_into_cache(self) -> None:
+        cargo_bin = self.root / "cargo-bin"
+        cargo_bin.mkdir()
+        fake_cargo = cargo_bin / "cargo"
+        fake_cargo.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "root = pathlib.Path(args[args.index('--root') + 1])\n"
+            "(root / 'bin').mkdir(parents=True, exist_ok=True)\n"
+            "tlx = root / 'bin' / 'tlx'\n"
+            "tlx.write_text('#!/bin/sh\\nexit 0\\n')\n"
+            "tlx.chmod(0o755)\n"
+        )
+        fake_cargo.chmod(0o755)
+        with mock.patch.dict(
+            os.environ, {"SPECULAR_LITE_CACHE": str(self.cache), "PATH": str(cargo_bin)}, clear=True
+        ):
+            prepared = self.prepare.prepare()
+        self.assertEqual(prepared["backend"], "native")
+        self.assertTrue(Path(prepared["tlx"]).is_relative_to(self.cache))
 
     def test_archives_cannot_write_outside_cache(self) -> None:
         archive = self.root / "bad.zip"
@@ -217,16 +128,16 @@ class LiteSkillTests(unittest.TestCase):
         self.assertFalse((self.cache / "escaped").exists())
 
     @unittest.skipUnless(os.name == "posix", "symbolic-link fixture")
-    def test_jre_symlink_cannot_escape(self) -> None:
+    def test_tar_symlink_cannot_escape(self) -> None:
         archive = self.root / "bad.tar.gz"
         with tarfile.open(archive, "w:gz") as bundle:
-            link = tarfile.TarInfo("jre/escape")
+            link = tarfile.TarInfo("pkg/escape")
             link.type = tarfile.SYMTYPE
             link.linkname = "../../outside"
             bundle.addfile(link)
         with self.assertRaises(ValueError):
-            self.prepare.unpack(archive, self.cache / "java")
-        self.assertFalse((self.cache / "java").exists())
+            self.prepare.unpack(archive, self.cache / "pkg")
+        self.assertFalse((self.cache / "pkg").exists())
 
 
 @unittest.skipUnless(os.name == "posix", "process fixtures use POSIX executables and signals")
@@ -237,9 +148,10 @@ class LiteRunnerTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.runner = self.root / "tlc.py"
         shutil.copyfile(SKILL / "scripts/tlc.py", self.runner)
-        self.java = self.root / "fake java"
+        self.tlx = self.root / "fake-tlx"
+        self.sema = self.root / "fake-sema"
         (self.root / "prepare.py").write_text(
-            f"def prepare():\n    return {{'java': {str(self.java)!r}, 'jars': ['test.jar']}}\n"
+            f"def prepare():\n    return {{'backend': 'native', 'tlx': {str(self.tlx)!r}, 'sema': {str(self.sema)!r}}}\n"
         )
         self.spec = self.root / "model directory" / "Test.tla"
         self.spec.parent.mkdir()
@@ -247,9 +159,9 @@ class LiteRunnerTests(unittest.TestCase):
         (self.spec.parent / "Test.cfg").write_text("fixture\n")
         self.log = self.root / "check.log"
 
-    def fake_java(self, body: str) -> None:
-        self.java.write_text(f"#!{sys.executable}\n{body}\n")
-        self.java.chmod(0o755)
+    def fake_tlx(self, body: str) -> None:
+        self.tlx.write_text(f"#!{sys.executable}\n{body}\n")
+        self.tlx.chmod(0o755)
 
     def command(self) -> list[str]:
         return [
@@ -263,8 +175,70 @@ class LiteRunnerTests(unittest.TestCase):
             str(self.log),
         ]
 
+    def test_runner_supports_native_parse_and_check_without_java(self) -> None:
+        self.fake_tlx("import sys\nprint('tlx:', sys.argv[1:])\nsys.exit(12)")
+        self.sema.write_text(f"#!{sys.executable}\nimport sys\nprint('sema:', sys.argv[1:])\nsys.exit(0)\n")
+        self.sema.chmod(0o755)
+
+        parse_log = self.root / "parse.log"
+        parse_res = subprocess.run(
+            [sys.executable, str(self.runner), "parse", str(self.spec), "--log", str(parse_log)],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(parse_res.returncode, 0, parse_res.stderr)
+        parse_rec = json.loads(parse_log.with_name("parse.log.run.json").read_text())
+        self.assertEqual(parse_rec["command"], [str(self.sema), "Test.tla"])
+
+        check_log = self.root / "native-check.log"
+        check_res = subprocess.run(
+            [
+                sys.executable,
+                str(self.runner),
+                "check",
+                str(self.spec),
+                "--config",
+                "Test.cfg",
+                "--heap",
+                "2g",
+                "--workers",
+                "4",
+                "--log",
+                str(check_log),
+                "--",
+                "-simulate",
+                "num=10",
+            ],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(check_res.returncode, 12, check_res.stderr)
+        check_rec = json.loads(check_log.with_name("native-check.log.run.json").read_text())
+        self.assertEqual(
+            check_rec["command"],
+            [
+                str(self.tlx),
+                "check",
+                "-tlc",
+                "-maxmem",
+                "2048",
+                "-workers",
+                "4",
+                "-dumpTrace",
+                "json",
+                str(check_log.with_name("native-check.log.trace.json").resolve()),
+                "-config",
+                "Test.cfg",
+                "-simulate",
+                "num=10",
+                "Test.tla",
+            ],
+        )
+
     def test_runner_preserves_failure_output_exit_and_command(self) -> None:
-        self.fake_java("import sys\nprint('counterexample output')\nprint('diagnostic', file=sys.stderr)\nsys.exit(12)")
+        self.fake_tlx("import sys\nprint('counterexample output')\nprint('diagnostic', file=sys.stderr)\nsys.exit(12)")
         result = subprocess.run(
             self.command() + ["--", "-simulate", "num=10"], cwd=self.root, capture_output=True, text=True
         )
@@ -281,7 +255,7 @@ class LiteRunnerTests(unittest.TestCase):
         self.assertEqual(self.log.read_bytes(), before)
 
     def test_termination_stops_child_and_records_incomplete_execution(self) -> None:
-        self.fake_java("import time\nprint('started', flush=True)\ntime.sleep(120)")
+        self.fake_tlx("import time\nprint('started', flush=True)\ntime.sleep(120)")
         with subprocess.Popen(self.command(), cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
                 deadline = time.monotonic() + 10

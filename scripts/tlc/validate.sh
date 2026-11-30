@@ -1,28 +1,17 @@
 #!/usr/bin/env bash
 
-# Use fixed tool directory to avoid re-downloading
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TOOLDIR="${TOOLDIR:-$(cd "$SCRIPT_DIR/../.." && pwd)/lib}"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+source "$PROJECT_ROOT/scripts/tlc/native_backend.sh" || exit 1
+select_tlx "$PROJECT_ROOT" || exit 1
 STATEDIR="$(mktemp -d)"
 trap 'rm -rf "$STATEDIR"' EXIT
 
 LOG_TO_FILE=false
-PARALLEL=$(nproc)
+PARALLEL=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN || echo 1)
 
 function show_usage {
     echo "usage: validate.sh [-p <parallel>] [-l] -s <spec> -c <config> <trace files>">&2
-}
-
-function install_tlaplus {
-    if [ -f "${TOOLDIR}/tla2tools.jar" ] && [ -f "${TOOLDIR}/CommunityModules-deps.jar" ]; then
-        echo "Using existing TLA+ tools from ${TOOLDIR}"
-    else
-        echo -n "Downloading TLA+ tools ... "
-        mkdir -p ${TOOLDIR}
-        wget -qN https://nightly.tlapl.us/dist/tla2tools.jar -P ${TOOLDIR}
-        wget -qN https://github.com/tlaplus/CommunityModules/releases/latest/download/CommunityModules-deps.jar -P ${TOOLDIR}
-        echo "done."
-    fi
 }
 
 function colored_text {
@@ -45,13 +34,8 @@ function colored_text {
 }
 
 function validate {
-    local id=${1}
-    local trace=${2}
-    local spec=${3}
-    local config=${4}
-    local tooldir=${5}
-    local statedir=${6}
-    local log_to_file=${7}
+    local spec=$1 config=$2 tooldir=$3 log_to_file=$5 id=$6 trace=$7
+    local statedir="$4/$id"
     local log=""
 
     if [ "${log_to_file}" = "true" ]; then
@@ -60,12 +44,13 @@ function validate {
     fi
     mkdir -p "${statedir}"
 
+    local checker=("$TLX_BIN" check -tlc -workers 1 -config "$config" "$spec" -metadir "$statedir")
     set -o pipefail
     if [ "${log_to_file}" = "true" ]; then
-        env JSON="${trace}" java -XX:+UseParallelGC -cp ${tooldir}/tla2tools.jar:${tooldir}/CommunityModules-deps.jar tlc2.TLC -config "${config}" "${spec}" -lncheck final -metadir "${statedir}" -fpmem 0.9 2>&1 | tee "${log}" | sed -nuE "s/<<\"Progress %:\", ([0-9]{1,2})>>$/${id} \1/p"
+        env JSON="${trace}" "${checker[@]}" 2>&1 | tee "${log}" | sed -nuE "s/<<\"Progress %:\", ([0-9]{1,2})>>$/${id} \1/p"
         local tlc_status=${PIPESTATUS[0]}
     else
-        env JSON="${trace}" java -XX:+UseParallelGC -cp ${tooldir}/tla2tools.jar:${tooldir}/CommunityModules-deps.jar tlc2.TLC -config "${config}" "${spec}" -lncheck final -metadir "${statedir}" -fpmem 0.9 2>&1 | sed -nuE "s/<<\"Progress %:\", ([0-9]{1,2})>>$/${id} \1/p"
+        env JSON="${trace}" "${checker[@]}" 2>&1 | sed -nuE "s/<<\"Progress %:\", ([0-9]{1,2})>>$/${id} \1/p"
         local tlc_status=${PIPESTATUS[0]}
     fi
 
@@ -140,11 +125,10 @@ fi
 echo "spec: ${SPEC}"
 echo "config: ${CONFIG}"
 
-install_tlaplus
-
 total=${#trace_files[@]}
 SECONDS=0
 
+export TLX_BIN
 export -f validate
 while read line; do
     tokens=(${line// / })
@@ -166,9 +150,9 @@ while read line; do
 done < \
 <(for i in ${!trace_files[@]}; do 
     progress[$i]=0
-    echo $i ${trace_files[$i]}
+    printf '%s\0%s\0' "$i" "${trace_files[$i]}"
 done | \
-xargs -I{} -P ${PARALLEL} bash -c 'validate $@' _ {} $SPEC $CONFIG $TOOLDIR $STATEDIR $LOG_TO_FILE)
+xargs -0 -n 2 -P "$PARALLEL" bash -c 'validate "$@"' _ "$SPEC" "$CONFIG" "$TOOLDIR" "$STATEDIR" "$LOG_TO_FILE")
 
 
 passed=0
