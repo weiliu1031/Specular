@@ -243,6 +243,80 @@ setup_python_tool_env() {
 
 TLX_GIT_URL="https://github.com/tlaplus-x/tlx"
 TLX_GIT_REV="5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8"
+NATIVE_RELEASE_TAG="native-${TLX_GIT_REV:0:7}"
+NATIVE_RELEASE_BASE="${SPECULAR_NATIVE_RELEASE_BASE:-https://github.com/specular-org/Specular/releases/download/$NATIVE_RELEASE_TAG}"
+
+detect_native_platform() {
+  local os_name arch_name
+  case "$(uname -s)" in
+    Linux) os_name="linux" ;;
+    Darwin) os_name="mac" ;;
+    *) return 1 ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64) arch_name="x64" ;;
+    aarch64|arm64) arch_name="aarch64" ;;
+    *) return 1 ;;
+  esac
+  printf '%s-%s\n' "$os_name" "$arch_name"
+}
+
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command_exists curl; then
+    curl -fsSL -o "$dest" "$url"
+  elif command_exists wget; then
+    wget -qO "$dest" "$url"
+  else
+    return 1
+  fi
+}
+
+try_download_prebuilt_native() {
+  local native_root="$1"
+  local platform archive_name archive_url sums_url tmp_dir expected actual
+
+  platform="$(detect_native_platform)" || return 1
+  archive_name="specular-native-${platform}.tar.gz"
+  archive_url="${SPECULAR_NATIVE_BUNDLE_URL:-${NATIVE_RELEASE_BASE}/${archive_name}}"
+  sums_url="${NATIVE_RELEASE_BASE}/SHA256SUMS.txt"
+
+  tmp_dir="$(mktemp -d)"
+  if ! download_file "$archive_url" "$tmp_dir/$archive_name" 2>/dev/null; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  expected="${SPECULAR_NATIVE_BUNDLE_SHA256:-}"
+  if [[ -z "$expected" && -z "${SPECULAR_NATIVE_BUNDLE_URL:-}" ]]; then
+    if download_file "$sums_url" "$tmp_dir/SHA256SUMS.txt" 2>/dev/null; then
+      expected="$(awk -v name="$archive_name" '{f=$2; sub(/^\*/, "", f); if (f == name) print $1}' "$tmp_dir/SHA256SUMS.txt" | head -n1)"
+    fi
+  fi
+  if [[ -n "$expected" ]]; then
+    if command_exists sha256sum; then
+      actual="$(sha256sum "$tmp_dir/$archive_name" | awk '{print $1}')"
+    elif command_exists shasum; then
+      actual="$(shasum -a 256 "$tmp_dir/$archive_name" | awk '{print $1}')"
+    else
+      actual=""
+    fi
+    if [[ -n "$actual" && "$actual" != "$expected" ]]; then
+      print_error "Checksum mismatch for $archive_name (expected $expected, got $actual)"
+      rm -rf "$tmp_dir"
+      return 1
+    fi
+  fi
+
+  mkdir -p "$native_root"
+  if ! tar -xzf "$tmp_dir/$archive_name" -C "$native_root" 2>/dev/null; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  rm -rf "$tmp_dir"
+  [[ -x "$native_root/bin/tlx" ]]
+}
 
 verify_native_backend() {
   local project_root="$1"
@@ -262,12 +336,17 @@ verify_native_backend() {
   fi
 
   if [[ -z "$tlx_bin" ]]; then
-    if command_exists cargo; then
-      print_status "Installing native tlx ($TLX_GIT_REV) into $native_root..."
+    print_status "Trying prebuilt native bundle ($NATIVE_RELEASE_TAG)..."
+    if try_download_prebuilt_native "$native_root"; then
+      tlx_bin="$native_root/bin/tlx"
+      [[ -x "$native_root/bin/specular-sema" ]] && sema_bin="$native_root/bin/specular-sema"
+      print_success "Installed prebuilt native binaries into $native_root/bin"
+    elif command_exists cargo; then
+      print_status "Prebuilt bundle unavailable; installing native tlx ($TLX_GIT_REV) via cargo..."
       cargo install --locked --git "$TLX_GIT_URL" --rev "$TLX_GIT_REV" --root "$native_root" tlx-cli
       tlx_bin="$native_root/bin/tlx"
     else
-      print_error "Native tlx not found and 'cargo' is not installed."
+      print_error "Native tlx not found, prebuilt download failed, and 'cargo' is not installed."
       print_error "Install Rust (https://rustup.rs) and re-run setup, or set SPECULAR_NATIVE_BIN."
       exit 1
     fi
@@ -276,7 +355,7 @@ verify_native_backend() {
   if [[ -z "$sema_bin" && -f "$project_root/tools/native-check/Cargo.toml" ]]; then
     if command_exists cargo; then
       print_status "Building native specular-sema into $native_root..."
-      cargo install --path "$project_root/tools/native-check" --root "$native_root"
+      cargo install --locked --path "$project_root/tools/native-check" --root "$native_root"
       sema_bin="$native_root/bin/specular-sema"
     else
       print_warning "Native specular-sema not found and 'cargo' is not installed; syntax/semantic checks need specular-sema."

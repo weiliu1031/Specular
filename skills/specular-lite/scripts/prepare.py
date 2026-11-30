@@ -6,11 +6,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -18,6 +20,11 @@ from pathlib import Path, PurePosixPath
 SKILL = Path(__file__).resolve().parents[1]
 TLX_GIT_URL = "https://github.com/tlaplus-x/tlx"
 TLX_GIT_REV = "5adc0d9a630c568cd4ad2f0b3e44ff109f6c23a8"
+NATIVE_RELEASE_TAG = f"native-{TLX_GIT_REV[:7]}"
+NATIVE_RELEASE_BASE = f"https://github.com/specular-org/Specular/releases/download/{NATIVE_RELEASE_TAG}"
+# Optional pinned SHA-256 checksums per platform ("linux-x64", "linux-aarch64", "mac-x64", "mac-aarch64").
+# When a platform is not pinned here, SHA256SUMS.txt from the release base is used to verify downloads.
+NATIVE_BUNDLE_HASHES: dict[str, str] = {}
 
 
 def cache_dir() -> Path:
@@ -114,8 +121,63 @@ def _executable(path: Path) -> str | None:
     return None
 
 
+def _platform_key() -> str | None:
+    system = {"Linux": "linux", "Darwin": "mac"}.get(platform.system())
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
+        platform.machine().lower()
+    )
+    if system and arch:
+        return f"{system}-{arch}"
+    return None
+
+
+def _fetch_checksum_from_manifest(manifest_url: str, filename: str) -> str | None:
+    request = urllib.request.Request(manifest_url, headers={"User-Agent": "Specular-Lite"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        text = response.read().decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[-1].lstrip("*") == filename:
+            return parts[0].lower()
+    return None
+
+
+def _download_and_unpack_bundle(
+    url: str,
+    native_root: Path,
+    tlx_name: str,
+    sema_name: str,
+    expected_sha256: str | None = None,
+) -> tuple[str, str | None]:
+    native_root.mkdir(parents=True, exist_ok=True)
+    request = urllib.request.Request(url, headers={"User-Agent": "Specular-Lite"})
+    with tempfile.NamedTemporaryFile(dir=native_root, suffix=".tar.gz", delete=False) as stream:
+        tmp_archive = Path(stream.name)
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                shutil.copyfileobj(response, stream)
+        except BaseException:
+            stream.close()
+            tmp_archive.unlink(missing_ok=True)
+            raise
+    try:
+        actual = sha256(tmp_archive)
+        if expected_sha256 is not None and actual != expected_sha256.lower():
+            raise RuntimeError(
+                f"Checksum mismatch for {url}: expected {expected_sha256.lower()}, got {actual}"
+            )
+        destination = native_root / f"bundle-{actual[:12]}"
+        unpack(tmp_archive, destination)
+    finally:
+        tmp_archive.unlink(missing_ok=True)
+    for found in destination.rglob(tlx_name):
+        if found.is_file() and os.access(found, os.X_OK):
+            return str(found.resolve()), _executable(found.parent / sema_name)
+    raise RuntimeError(f"Downloaded native bundle did not contain an executable {tlx_name}")
+
+
 def _install_native_into_cache(tlx_name: str, sema_name: str) -> tuple[str, str | None]:
-    """Install native tlx (and specular-sema if source is present) into cache_dir()/native."""
+    """Install native tlx (and specular-sema) into cache_dir()/native via prebuilt release or cargo."""
     native_root = cache_dir() / "native"
     native_bin = native_root / "bin"
     cached_tlx = _executable(native_bin / tlx_name)
@@ -123,33 +185,49 @@ def _install_native_into_cache(tlx_name: str, sema_name: str) -> tuple[str, str 
     if cached_tlx is not None:
         return cached_tlx, cached_sema
 
+    # Reuse previously unpacked prebuilt bundle in cache_dir()/native/bundle-*
+    if native_root.is_dir():
+        for bundle_dir in sorted(native_root.glob("bundle-*"), reverse=True):
+            if (bundle_dir / ".complete").is_file():
+                for found in bundle_dir.rglob(tlx_name):
+                    if found.is_file() and os.access(found, os.X_OK):
+                        return str(found.resolve()), _executable(found.parent / sema_name)
+
+    # 1. Explicit prebuilt bundle URL override
     bundle_url = os.environ.get("SPECULAR_NATIVE_BUNDLE_URL")
     if bundle_url:
         print(f"Downloading native bundle from {bundle_url}...", file=sys.stderr, flush=True)
-        request = urllib.request.Request(bundle_url, headers={"User-Agent": "Specular-Lite"})
-        native_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=native_root, suffix=".tar.gz", delete=False) as stream:
-            tmp_archive = Path(stream.name)
-            try:
-                with urllib.request.urlopen(request, timeout=120) as response:
-                    shutil.copyfileobj(response, stream)
-            except BaseException:
-                stream.close()
-                tmp_archive.unlink(missing_ok=True)
-                raise
-        try:
-            unpack(tmp_archive, native_root / "bundle")
-        finally:
-            tmp_archive.unlink(missing_ok=True)
-        for found in (native_root / "bundle").rglob(tlx_name):
-            if found.is_file() and os.access(found, os.X_OK):
-                return str(found.resolve()), _executable(found.parent / sema_name)
-        raise RuntimeError(f"Downloaded native bundle did not contain an executable {tlx_name}")
+        return _download_and_unpack_bundle(
+            bundle_url,
+            native_root,
+            tlx_name,
+            sema_name,
+            expected_sha256=os.environ.get("SPECULAR_NATIVE_BUNDLE_SHA256"),
+        )
 
+    # 2. Prebuilt GitHub Release bundle for this OS/arch (zero toolchain required)
+    plat = _platform_key()
+    if plat is not None:
+        release_base = os.environ.get("SPECULAR_NATIVE_RELEASE_BASE", NATIVE_RELEASE_BASE).rstrip("/")
+        archive_name = f"specular-native-{plat}.tar.gz"
+        archive_url = f"{release_base}/{archive_name}"
+        try:
+            expected_hash = NATIVE_BUNDLE_HASHES.get(plat)
+            if expected_hash is None:
+                expected_hash = _fetch_checksum_from_manifest(f"{release_base}/SHA256SUMS.txt", archive_name)
+            if expected_hash is not None:
+                print(f"Downloading prebuilt native bundle {archive_name}...", file=sys.stderr, flush=True)
+                return _download_and_unpack_bundle(
+                    archive_url, native_root, tlx_name, sema_name, expected_sha256=expected_hash
+                )
+        except (urllib.error.URLError, OSError) as err:
+            print(f"Prebuilt native bundle unavailable ({err}); trying cargo fallback...", file=sys.stderr, flush=True)
+
+    # 3. Fallback: compile from source via cargo
     cargo = shutil.which("cargo")
     if cargo is None:
         raise RuntimeError(
-            "Native TLA+ checker 'tlx' not found and 'cargo' is not on PATH. "
+            "Native TLA+ checker 'tlx' not found, prebuilt release download was unavailable, and 'cargo' is not on PATH. "
             "Install Rust (https://rustup.rs), set SPECULAR_NATIVE_BIN, or set SPECULAR_NATIVE_BUNDLE_URL."
         )
 
@@ -177,7 +255,7 @@ def _install_native_into_cache(tlx_name: str, sema_name: str) -> tuple[str, str 
     if sema_src is not None and (sema_src / "Cargo.toml").is_file() and _executable(native_bin / sema_name) is None:
         print(f"Building native specular-sema into {native_root}...", file=sys.stderr, flush=True)
         subprocess.run(
-            [cargo, "install", "--path", str(sema_src), "--root", str(native_root)],
+            [cargo, "install", "--locked", "--path", str(sema_src), "--root", str(native_root)],
             check=True,
         )
     return tlx, _executable(native_bin / sema_name)

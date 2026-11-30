@@ -4,9 +4,9 @@ These helpers use Python 3.10+ and its standard library. Run them by their absol
 
 ## Preparation
 
-`python3 scripts/prepare.py` prints JSON describing the resolved native runtime (`backend: "native"`, `tlx`, optional `sema`) plus `guides` and `shared`. It looks for `tlx` (and `specular-sema`) in `SPECULAR_NATIVE_BIN`, `SPECULAR_ROOT/_build/native/bin`, the repository's `_build/native/bin`, the user cache (`~/.cache/specular-lite/native/bin`), and `PATH`. If not found yet, it automatically downloads a prebuilt archive from `SPECULAR_NATIVE_BUNDLE_URL` (when set) or compiles and installs the pinned `tlx` revision into the user cache using `cargo` (and builds `specular-sema` when `tools/native-check` is present). No JVM or JARs are used.
+`python3 scripts/prepare.py` prints JSON describing the resolved native runtime (`backend: "native"`, `tlx`, optional `sema`) plus `guides` and `shared`. It looks for `tlx` (and `specular-sema`) in `SPECULAR_NATIVE_BIN`, `SPECULAR_ROOT/_build/native/bin`, the repository's `_build/native/bin`, the user cache (`~/.cache/specular-lite/native/`), and `PATH`. If not found yet, it downloads the platform prebuilt archive from GitHub Releases (verified against `SHA256SUMS.txt`, zero Java or Rust toolchain required), or from `SPECULAR_NATIVE_BUNDLE_URL` when set, and falls back to `cargo install` if a prebuilt bundle is unavailable.
 
-`SPECULAR_LITE_CACHE` overrides the cache directory. `SPECULAR_NATIVE_BIN` selects a directory containing native `tlx` (and `specular-sema`). `SPECULAR_NATIVE_BUNDLE_URL` points to an optional prebuilt `.tar.gz`/`.zip` archive. Neither helper edits shell profiles or agent settings. Preparation never starts a model check.
+`SPECULAR_LITE_CACHE` overrides the cache directory. `SPECULAR_NATIVE_BIN` selects a directory containing native `tlx` (and `specular-sema`). `SPECULAR_NATIVE_RELEASE_BASE` overrides the release download base URL, and `SPECULAR_NATIVE_BUNDLE_URL` (with optional `SPECULAR_NATIVE_BUNDLE_SHA256`) points directly to a prebuilt archive. Neither helper edits shell profiles or agent settings. Preparation never starts a model check.
 
 ## Parsing and checking
 

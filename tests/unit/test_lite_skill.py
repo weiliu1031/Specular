@@ -91,7 +91,66 @@ class LiteSkillTests(unittest.TestCase):
     def test_preparation_fails_cleanly_when_native_tlx_and_cargo_missing(self) -> None:
         with (
             mock.patch.dict(os.environ, {"SPECULAR_LITE_CACHE": str(self.cache), "PATH": ""}, clear=True),
+            mock.patch.object(
+                self.prepare.urllib.request,
+                "urlopen",
+                side_effect=self.prepare.urllib.error.URLError("offline"),
+            ),
             self.assertRaisesRegex(RuntimeError, "Native TLA\\+ checker 'tlx' not found"),
+        ):
+            self.prepare.prepare()
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses POSIX executables")
+    def test_preparation_downloads_verified_prebuilt_release_without_cargo(self) -> None:
+        import hashlib
+        import io
+
+        archive = self.root / "specular-native-linux-x64.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            for name in ("bin/tlx", "bin/specular-sema"):
+                payload = b"#!/bin/sh\nexit 0\n"
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                info.mode = 0o755
+                bundle.addfile(info, io.BytesIO(payload))
+        archive_bytes = archive.read_bytes()
+        digest = hashlib.sha256(archive_bytes).hexdigest()
+        manifest = f"{digest}  specular-native-linux-x64.tar.gz\n".encode()
+
+        def fake_urlopen(req, timeout=30):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("SHA256SUMS.txt"):
+                return io.BytesIO(manifest)
+            if url.endswith("specular-native-linux-x64.tar.gz"):
+                return io.BytesIO(archive_bytes)
+            raise AssertionError(f"unexpected url: {url}")
+
+        with (
+            mock.patch.dict(os.environ, {"SPECULAR_LITE_CACHE": str(self.cache), "PATH": ""}, clear=True),
+            mock.patch.object(self.prepare.platform, "system", return_value="Linux"),
+            mock.patch.object(self.prepare.platform, "machine", return_value="x86_64"),
+            mock.patch.object(self.prepare.urllib.request, "urlopen", side_effect=fake_urlopen),
+        ):
+            prepared = self.prepare.prepare()
+        self.assertEqual(prepared["backend"], "native")
+        self.assertTrue(Path(prepared["tlx"]).is_relative_to(self.cache))
+        self.assertTrue(Path(prepared["sema"]).is_relative_to(self.cache))
+
+    def test_preparation_rejects_corrupt_prebuilt_bundle_checksum(self) -> None:
+        import io
+
+        def fake_urlopen(req, timeout=30):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("SHA256SUMS.txt"):
+                return io.BytesIO(f"{'0' * 64}  specular-native-linux-x64.tar.gz\n".encode())
+            return io.BytesIO(b"corrupted bytes")
+
+        with (
+            mock.patch.dict(os.environ, {"SPECULAR_LITE_CACHE": str(self.cache), "PATH": ""}, clear=True),
+            mock.patch.object(self.prepare.platform, "system", return_value="Linux"),
+            mock.patch.object(self.prepare.platform, "machine", return_value="x86_64"),
+            mock.patch.object(self.prepare.urllib.request, "urlopen", side_effect=fake_urlopen),
+            self.assertRaisesRegex(RuntimeError, "Checksum mismatch"),
         ):
             self.prepare.prepare()
 
@@ -111,8 +170,13 @@ class LiteSkillTests(unittest.TestCase):
             "tlx.chmod(0o755)\n"
         )
         fake_cargo.chmod(0o755)
-        with mock.patch.dict(
-            os.environ, {"SPECULAR_LITE_CACHE": str(self.cache), "PATH": str(cargo_bin)}, clear=True
+        with (
+            mock.patch.dict(os.environ, {"SPECULAR_LITE_CACHE": str(self.cache), "PATH": str(cargo_bin)}, clear=True),
+            mock.patch.object(
+                self.prepare.urllib.request,
+                "urlopen",
+                side_effect=self.prepare.urllib.error.URLError("offline"),
+            ),
         ):
             prepared = self.prepare.prepare()
         self.assertEqual(prepared["backend"], "native")
